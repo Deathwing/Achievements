@@ -48,6 +48,9 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      - name: Install Lua
+        run: sudo apt-get update && sudo apt-get install -y lua5.4 luajit
+
       - name: Verify tag matches addon version
         run: |
           set -euo pipefail
