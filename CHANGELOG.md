@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.3 - 2026-12-03
+
+- Battleground objectives no longer count twice after rejoining a battle, and requeueing into the same battleground counts as a new battle.
+- A player with your name, nearby or from another realm, no longer counts as you in duels, arena wins, Last Man Standing or roll lines.
+- Looting a specific item: items added in a data update also count copies you already own.
+- /ach-compare and /ach-fetch accept names typed in lowercase.
+- WoW Forever: new Darkspear Islands, Arathi Basin objective, 40-player raid and Times camped statistics.
+- WoW Forever: reopening or gathering a corpse someone else killed no longer counts as a kill.
+
 ## 1.2.2 - 2026-11-25
 
 - Battleground objective achievements (flag captures, bases, graveyards, towers) now count.

@@ -687,13 +687,6 @@ function Achievements.RequestAchievementComparison(target, unit, forceShortName)
 	local normalised = NormaliseName(resolvedTarget, resolvedHasRealm);
 	local targetHasRealm = resolvedHasRealm or NameIncludesRealm(normalised);
 	local sendTarget = normalised;
-	if sendTarget and not targetHasRealm and not unit and not IS_FOREVER then
-		local lowerTarget = string.lower(sendTarget);
-		if lowerTarget ~= sendTarget then
-			DebugCompare("request short send lowercased normalised=" .. DebugValue(sendTarget) .. " sendTarget=" .. DebugValue(lowerTarget));
-		end
-		sendTarget = lowerTarget;
-	end
 	local requestKey = GetPendingRequestKey(normalised, targetHasRealm);
 	DebugCompare("request final resolvedTarget=" .. DebugValue(resolvedTarget) .. " resolvedHasRealm=" .. DebugValue(resolvedHasRealm) .. " normalised=" .. DebugValue(normalised) .. " requestKey=" .. DebugValue(requestKey) .. " sendTarget=" .. DebugValue(sendTarget));
 	if not normalised then
@@ -747,7 +740,7 @@ EnsureListener();
 SLASH_ACHIEVEMENTSCOMPARE1 = "/ach-compare";
 SlashCmdList["ACHIEVEMENTSCOMPARE"] = function(arg)
 	DebugCompare("slash /ach-compare arg=" .. DebugValue(arg));
-	Achievements.RequestAchievementComparison(arg, nil, false);
+	Achievements.RequestAchievementComparison(Private.CanonicalTypedPlayerName(arg) or arg, nil, false);
 end
 
 -- ---------------------------------------------------------------------------
@@ -880,11 +873,14 @@ local function CanCompareContext(contextData)
 		return target ~= nil and not Private.IsSelfName(target);
 	end
 	local name = contextData.name;
-	if not name or name == "" then
+	if IsSecret(name) or type(name) ~= "string" or name == "" then
 		return false;
 	end
-	local localName = UnitName("player");
-	return not (localName and NormaliseName(name) == NormaliseName(localName));
+	local server = contextData.server;
+	if not IsSecret(server) and type(server) == "string" and server ~= "" and not name:find("-", 1, true) then
+		name = name .. "-" .. server;
+	end
+	return not Private.IsSelfName(name);
 end
 
 local function OnUnitPopupCompareClick(contextData)

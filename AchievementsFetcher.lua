@@ -75,15 +75,7 @@ local function SanitiseStoredFetcherPlayers(players)
 end
 
 local function IsLocalName(name)
-	if IS_FOREVER then
-		return Private.IsSelfName(name);
-	end
-	local localName = UnitName("player");
-	if not localName then
-		return false;
-	end
-	local shortName = Ambiguate(name or "", "short") or tostring(name or ""):match("^([^%-]+)");
-	return shortName == localName;
+	return Private.IsSelfName(name);
 end
 
 local function PrintMessage(message)
@@ -312,7 +304,7 @@ local function RequestPlayer(target)
 		end
 	end
 	if not preserveTargetRealm then
-		sendTarget = IS_FOREVER and key or string.lower(key);
+		sendTarget = key;
 	end
 	pendingRequests[key] = {
 		target = key,
@@ -376,7 +368,7 @@ end
 
 function Achievements.FetchAchievementsFromPlayer(target)
 	EnsureListener();
-	if not RequestPlayer(target) then
+	if not RequestPlayer(Private.CanonicalTypedPlayerName(target) or target) then
 		PrintMessage("Usage: /ach-fetch player <name>");
 	end
 end

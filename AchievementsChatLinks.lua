@@ -290,16 +290,7 @@ local function IsLocalChatSender(event, sender)
 		return true;
 	end
 
-	if Achievements.IS_FOREVER then
-		return Achievements.private.IsSelfName(sender);
-	end
-
-	local playerName = UnitName("player");
-	if not playerName or not sender then
-		return false;
-	end
-
-	return Ambiguate(sender, "none") == playerName;
+	return Achievements.private.IsSelfName(sender);
 end
 
 local function AchievementChatLinkFilter(_, event, message, sender, language, channelString, target, flags, unknown, channelNumber, channelName, unknown2, counter, guid, bnSenderID)

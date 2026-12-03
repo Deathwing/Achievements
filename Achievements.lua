@@ -27,6 +27,13 @@ function Private.IsSecret(value)
 	return issecretvalue ~= nil and issecretvalue(value) == true;
 end
 
+local function SquashRealm(realm)
+	if Private.IsSecret(realm) or type(realm) ~= "string" then
+		return "";
+	end
+	return string.lower((realm:gsub("[%s%-]", "")));
+end
+
 if Achievements.IS_FOREVER then
 	-- Forever has no realms: a player is "First Surname" and UnitName's second return is the surname.
 	function Private.NormaliseForeverName(name)
@@ -64,6 +71,51 @@ if Achievements.IS_FOREVER then
 		end
 		normalised, own = string.lower(normalised), string.lower(own);
 		return normalised == own or (allowFirstName == true and normalised == own:match("^(%S+)"));
+	end
+
+	-- An unreadable member name counts as a shared first name.
+	function Private.GroupHasOtherFirstName()
+		local own = Private.UnitFullName("player");
+		local first = own and string.lower(own):match("^(%S+)");
+		if not first then
+			return true;
+		end
+		local raid = IsInRaid();
+		for i = 1, (raid and GetNumGroupMembers() or GetNumSubgroupMembers()) do
+			local unit = (raid and "raid" or "party") .. i;
+			local isSelf = UnitIsUnit(unit, "player");
+			if Private.IsSecret(isSelf) then
+				return true;
+			end
+			if not isSelf then
+				local name = Private.UnitFullName(unit);
+				if not name or string.lower(name):match("^(%S+)") == first then
+					return true;
+				end
+			end
+		end
+		return false;
+	end
+else
+	-- Your bare name or Name-<your realm>; a name from any other realm is never you.
+	function Private.IsSelfName(name)
+		if Private.IsSecret(name) or type(name) ~= "string" then
+			return false;
+		end
+		local own = UnitName("player");
+		if Private.IsSecret(own) or type(own) ~= "string" or own == "" then
+			return false;
+		end
+		name = name:match("^%s*(.-)%s*$");
+		local base, realm = name:match("^([^%-]+)%-(.+)$");
+		if string.lower(base or name) ~= string.lower(own) then
+			return false;
+		end
+		if not base then
+			return true;
+		end
+		realm = SquashRealm(realm);
+		return realm ~= "" and (realm == SquashRealm(GetNormalizedRealmName and GetNormalizedRealmName()) or realm == SquashRealm(GetRealmName()));
 	end
 end
 
@@ -578,6 +630,101 @@ function Achievements.GetKnownPlayerFullName(name)
 		return fullName, true;
 	end
 	return shortName or name, false;
+end
+
+do
+	local function RosterUnitName(unit)
+		if Achievements.IS_FOREVER then
+			return Private.UnitFullName(unit);
+		end
+		local name, realm = UnitName(unit);
+		if Private.IsSecret(name) or Private.IsSecret(realm) or type(name) ~= "string" or name == "" then
+			return nil;
+		end
+		return (type(realm) == "string" and realm ~= "") and (name .. "-" .. realm) or name;
+	end
+
+	local function ForEachRosterName(callback)
+		for _, unit in ipairs({ "target", "focus", "mouseover" }) do
+			local isPlayer = UnitExists(unit) and UnitIsPlayer(unit);
+			if not Private.IsSecret(isPlayer) and isPlayer then
+				callback(RosterUnitName(unit));
+			end
+		end
+		local raid = IsInRaid();
+		for i = 1, (raid and GetNumGroupMembers() or GetNumSubgroupMembers()) do
+			callback(RosterUnitName((raid and "raid" or "party") .. i));
+		end
+		if IsInGuild() then
+			for i = 1, GetNumGuildMembers() do
+				callback((GetGuildRosterInfo(i)));
+			end
+		end
+		local friends = rawget(_G, "C_FriendList");
+		if type(friends) == "table" and friends.GetNumFriends and friends.GetFriendInfoByIndex then
+			for i = 1, (friends.GetNumFriends() or 0) do
+				local info = friends.GetFriendInfoByIndex(i);
+				callback(type(info) == "table" and info.name or nil);
+			end
+		end
+	end
+
+	local function UpperFirst(word)
+		return (word:gsub("^%l", string.upper));
+	end
+
+	function Private.CanonicalTypedPlayerName(typed)
+		if Private.IsSecret(typed) or type(typed) ~= "string" then
+			return nil;
+		end
+		typed = typed:match("^%s*(.-)%s*$");
+		if typed == "" then
+			return nil;
+		end
+		if Achievements.IS_FOREVER then
+			typed = Private.NormaliseForeverName(typed);
+			if not typed then
+				return nil;
+			end
+			local want = string.lower(typed);
+			local firstOnly = not want:find(" ", 1, true);
+			local exact, byFirst, firstCount = nil, nil, 0;
+			local seen = {};
+			ForEachRosterName(function(candidate)
+				candidate = not Private.IsSecret(candidate) and Private.NormaliseForeverName(candidate) or nil;
+				if not candidate or Private.IsSelfName(candidate) then
+					return;
+				end
+				local lower = string.lower(candidate);
+				if lower == want then
+					exact = candidate;
+				elseif firstOnly and lower:match("^(%S+) ") == want and not seen[lower] then
+					seen[lower] = true;
+					byFirst, firstCount = candidate, firstCount + 1;
+				end
+			end);
+			return exact or (firstCount == 1 and byFirst) or (typed:gsub("%S+", UpperFirst));
+		end
+		local ownRealm = SquashRealm(GetNormalizedRealmName and GetNormalizedRealmName() or GetRealmName());
+		local base, realm = typed:match("^([^%-]+)%-(.+)$");
+		local wantBase = string.lower(base or typed);
+		local wantRealm = realm and SquashRealm(realm) or ownRealm;
+		local match;
+		ForEachRosterName(function(candidate)
+			if Private.IsSecret(candidate) or type(candidate) ~= "string" or candidate == "" then
+				return;
+			end
+			local cBase, cRealm = candidate:match("^([^%-]+)%-(.+)$");
+			cBase = cBase or candidate;
+			if string.lower(cBase) == wantBase and (cRealm and SquashRealm(cRealm) or ownRealm) == wantRealm then
+				match = realm and candidate or cBase;
+			end
+		end);
+		if match then
+			return match;
+		end
+		return realm and (UpperFirst(base) .. "-" .. realm) or UpperFirst(typed);
+	end
 end
 
 -- Achievements with the ACCOUNT_WIDE flag are shared between every

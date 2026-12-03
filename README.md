@@ -105,6 +105,7 @@ The companion `AchievementsData` addon is generated from 3.4.5.63697 data (plus 
 
 - Classic Era: 383 achievements and 177 statistics.
 - The Burning Crusade: 643 achievements and 254 statistics.
+- World of Warcraft: Forever: 383 achievements and 191 statistics.
 - Included localizations: `deDE`, `esES`, `esMX`, `frFR`, `koKR`, `ptBR`, `ruRU`, `zhCN`, and `zhTW`.
 
 Runtime localization overlays are applied from `AchievementsData` based on your game client locale. Use `/ach locale <code>` to override that choice with any locale available in the installed data package, or `/ach locale auto` to restore automatic selection. The account-wide selection applies to every character and persists across sessions. A successful selection change reloads the interface. If the selected client locale has no available overlay, the generated English (`enUS`) base data is used.

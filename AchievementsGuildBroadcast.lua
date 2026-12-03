@@ -158,19 +158,8 @@ local function HandleIncomingBroadcast(payload, sender, channel)
 
 	-- Don't echo our own broadcast back to ourselves; the local PrintMessage
 	-- already handled it from MarkAchievementComplete.
-	if IS_FOREVER then
-		if Private.IsSelfName(displayName) then
-			return;
-		end
-	else
-		local localName = UnitName("player");
-		local shortDisplayName = displayName;
-		if shortDisplayName then
-			shortDisplayName = Ambiguate(shortDisplayName, "none");
-		end
-		if localName and shortDisplayName and string.lower(shortDisplayName) == string.lower(localName) then
-			return;
-		end
+	if Private.IsSelfName(displayName) then
+		return;
 	end
 
 	if not Private.FormatAchievementBroadcast then
@@ -277,24 +266,8 @@ local function ParseAchievementLinkPayload(fullLink)
 	return playerName, completionTimestamp > 0, month, day, year, true, criteriaProgress;
 end
 
-local function GetShortPlayerName(name)
-	if type(name) ~= "string" or name == "" then
-		return nil;
-	end
-	local shortName = Ambiguate(name, "short");
-	if shortName and shortName ~= "" then
-		return shortName;
-	end
-	return name:match("^([^%-]+)") or name;
-end
-
 local function IsLocalPlayerName(name)
-	if IS_FOREVER then
-		return Private.IsSelfName(name);
-	end
-	local localName = UnitName("player");
-	local shortName = GetShortPlayerName(name);
-	return localName and shortName and string.lower(localName) == string.lower(shortName);
+	return Private.IsSelfName(name);
 end
 
 local function AddCompletedByLine(tooltip, playerName, month, day, year)

@@ -105,15 +105,7 @@ local function SanitiseStoredPlayerNames(players)
 end
 
 local function IsLocalName(name)
-	if IS_FOREVER then
-		return Private.IsSelfName(name);
-	end
-	local localName = UnitName("player");
-	if not localName or not name then
-		return false;
-	end
-	local shortName = Ambiguate(name, "short") or tostring(name):match("^([^%-]+)") or name;
-	return shortName == localName;
+	return Private.IsSelfName(name);
 end
 
 local function GetLocalPlayerName()

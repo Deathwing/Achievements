@@ -23,6 +23,7 @@ World of Warcraft: Forever loads its own generated data set, `AchievementsData_C
 - Source: 3.4.5.63697 CSV data, plus Forever's own game tables for World of Warcraft: Forever
 - Classic Era: 383 achievements and 177 statistics
 - The Burning Crusade: 643 achievements and 254 statistics
+- World of Warcraft: Forever: 383 achievements and 191 statistics
 - Included localizations: `deDE`, `esES`, `esMX`, `frFR`, `koKR`, `ptBR`, `ruRU`, `zhCN`, and `zhTW`
 
 ## What This Package Contains

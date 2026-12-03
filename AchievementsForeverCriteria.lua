@@ -56,6 +56,7 @@ local pendingDeath = false;
 local gatherCast;
 local gatherLootWindow = false;
 local lootedCorpses = {};
+local tapDeniedUnits = {};
 
 local IsSecret = Private.IsSecret;
 
@@ -99,6 +100,7 @@ local function PruneState(now)
 	PruneExpired(engagedUnits, now, ENGAGED_WINDOW);
 	PruneExpired(pendingDeadUnits, now, PENDING_DEAD_WINDOW);
 	PruneExpired(lootedCorpses, now, LOOTED_CORPSE_WINDOW);
+	PruneExpired(tapDeniedUnits, now, LOOTED_CORPSE_WINDOW);
 	for sessionID, totals in pairs(meterTotals) do
 		if not pendingMeterSessions[sessionID] and now - (totals.at or 0) > METER_SESSION_WINDOW then
 			meterTotals[sessionID] = nil;
@@ -305,9 +307,10 @@ local function RememberPlayerUnit(unit, guid)
 		if fullName then
 			playerGUIDByName[fullName] = guid;
 		end
-		-- First names of surnamed players are read only when no exact name matches.
+		-- Read only when no exact name matches; a first name shared by two players reads as unknown.
 		if fullName ~= name then
-			playerGUIDByFirstName[name] = guid;
+			local known = playerGUIDByFirstName[name];
+			playerGUIDByFirstName[name] = (known == nil or known == guid) and guid or false;
 		end
 		Resolvers.CacheTargetFacts(guid, unit, nil, nil);
 	end
@@ -322,6 +325,10 @@ local function InspectUnit(unit)
 		return false;
 	end
 	local now = GetTime();
+	local denied = UnitIsTapDenied(unit);
+	if not IsSecret(denied) then
+		tapDeniedUnits[guid] = denied and now or nil;
+	end
 	if UnitIsDead(unit) then
 		if creditedKills[guid] then
 			return false;
@@ -450,9 +457,7 @@ local function RecordLootSources()
 		return false;
 	end
 	local gathering = IsGatherLootWindow();
-	if gathering == "secret" then
-		return false;
-	end
+	local creditable = gathering ~= true and gathering ~= "secret";
 	local recorded = false;
 	for slot = 1, GetNumLootItems() do
 		local ok, sources = pcall(function()
@@ -467,9 +472,13 @@ local function RecordLootSources()
 						local unit = UnitTokenFromGUID and UnitTokenFromGUID(guid);
 						local seen = not IsSecret(unit) and unit and UnitExists(unit);
 						local alive = seen and not UnitIsDead(unit);
+						local denied = seen and UnitIsTapDenied(unit);
+						if seen and not IsSecret(denied) then
+							tapDeniedUnits[guid] = denied and GetTime() or nil;
+						end
 						-- Pick-pocket victims are alive; a corpse looted once never credits from loot again.
 						if not alive and (seen or gathering ~= "pocket") then
-							if gathering ~= true and not creditedKills[guid] and not lootedCorpses[guid] then
+							if creditable and not IsSecret(denied) and not tapDeniedUnits[guid] and not creditedKills[guid] and not lootedCorpses[guid] then
 								recorded = CreditCreatureKill(guid, creatureID, nil, true) or recorded;
 							end
 							lootedCorpses[guid] = GetTime();
@@ -586,7 +595,7 @@ local function RecordHonorGainKill(message)
 		return false;
 	end
 	name = Private.NormaliseForeverName(name) or name;
-	local ctx = Resolvers.BuildKillCombatContext(UnitGUID("player"), nil, playerGUIDByName[name] or playerGUIDByFirstName[name], nil, nil);
+	local ctx = Resolvers.BuildKillCombatContext(UnitGUID("player"), nil, playerGUIDByName[name] or playerGUIDByFirstName[name] or nil, nil, nil);
 	ctx.targetIsPlayer = true;
 	ctx.targetIsEnemy = true;
 	local refreshTypes;

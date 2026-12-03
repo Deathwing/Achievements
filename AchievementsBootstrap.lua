@@ -80,6 +80,9 @@ end
 RegisterEventSafe("BATTLEGROUND_POINTS_UPDATE");
 RegisterEventSafe("PVP_WORLDSTATE_UPDATE");
 RegisterEventSafe("CHAT_MSG_SYSTEM");
+RegisterEventSafe("DUEL_REQUESTED");
+RegisterEventSafe("DUEL_TO_THE_DEATH_REQUESTED");
+RegisterEventSafe("DUEL_FINISHED");
 RegisterEventSafe("CHAT_MSG_BG_SYSTEM_ALLIANCE");
 RegisterEventSafe("CHAT_MSG_BG_SYSTEM_HORDE");
 RegisterEventSafe("CHAT_MSG_BG_SYSTEM_NEUTRAL");
@@ -181,6 +184,20 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	if event == "CHAT_MSG_SYSTEM" then
 		if Achievements.RecordDuelOutcomeFromSystemMessage then
 			Achievements.RecordDuelOutcomeFromSystemMessage(arg1);
+		end
+		return;
+	end
+
+	if event == "DUEL_FINISHED" then
+		if Achievements.RecordDuelFinished then
+			Achievements.RecordDuelFinished();
+		end
+		return;
+	end
+
+	if event == "DUEL_REQUESTED" or event == "DUEL_TO_THE_DEATH_REQUESTED" then
+		if Achievements.RecordDuelRequested then
+			Achievements.RecordDuelRequested(arg1);
 		end
 		return;
 	end
@@ -319,9 +336,6 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	end
 
 	if event == "PVP_MATCH_COMPLETE" then
-		if Achievements.NoteBattlefieldMatchComplete then
-			Achievements.NoteBattlefieldMatchComplete();
-		end
 		if Achievements.RequestBattlefieldObjectiveScore then
 			Achievements.RequestBattlefieldObjectiveScore();
 		end
@@ -368,8 +382,8 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		if Achievements.ClearCharacterScanCache then
 			Achievements.ClearCharacterScanCache();
 		end
-		if event == "BAG_UPDATE_DELAYED" and Achievements.BackfillLootedItems then
-			Achievements.BackfillLootedItems(true);
+		if event == "BAG_UPDATE_DELAYED" and Achievements.ScheduleLootedItemBackfill then
+			Achievements.ScheduleLootedItemBackfill();
 		end
 		ScheduleCriteriaRefresh(true, 0.35, event);
 		return;

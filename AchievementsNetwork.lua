@@ -150,15 +150,7 @@ local function SanitiseWhisperTarget(channel, target, preserveTargetRealm)
 end
 
 local function IsLocalSender(sender)
-	if IS_FOREVER then
-		return Private.IsSelfName(sender);
-	end
-	local localName = UnitName("player");
-	if not localName or not sender then
-		return false;
-	end
-	local shortSender = Ambiguate(sender, "short") or sender:match("^([^%-]+)") or sender;
-	return shortSender == localName;
+	return Private.IsSelfName(sender);
 end
 
 local function PrintMessage(message)
