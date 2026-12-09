@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.4 - 2026-12-09
+
+- Far less lag from looting, kills, reputation changes, quest turn-ins and other busy moments.
+- Comparing achievements and sharing titles no longer slow the game when many players ask at once.
+- Learning a recipe or getting new mail updates achievements right away.
+- A duel still counts when you /reload during it.
+- Era and TBC: back-to-back matches of the same battleground count as separate battles.
+
 ## 1.2.3 - 2026-12-03
 
 - Battleground objectives no longer count twice after rejoining a battle, and requeueing into the same battleground counts as a new battle.

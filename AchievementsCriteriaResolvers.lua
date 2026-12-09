@@ -957,18 +957,34 @@ Resolvers.classicRidingSkillNames = {
 
 local function ClearCompletedQuestLookup()
 	completedQuestLookupCache = nil;
+	Resolvers.questCountCache = nil;
+	Private.MarkCriteriaSourceChanged("quests");
 end
 
 local function ClearExploredWorldMapOverlayCache()
 	exploredWorldMapOverlayCache = nil;
+	Private.MarkCriteriaSourceChanged("exploration");
 end
 
-local function ClearCharacterScanCache()
-	knownSpellCache = nil;
-	skillLineCache = nil;
-	factionCountCache = nil;
-	itemCountCache = nil;
-	equippedItemCache = nil;
+local function ClearCharacterScanCache(part)
+	if part == nil or part == "spells" then
+		knownSpellCache = nil;
+		Private.MarkCriteriaSourceChanged("spells");
+	end
+	if part == nil or part == "skills" then
+		skillLineCache = nil;
+		Private.MarkCriteriaSourceChanged("skills");
+	end
+	if part == nil or part == "factions" then
+		factionCountCache = nil;
+		Private.MarkCriteriaSourceChanged("factions");
+	end
+	if part == nil or part == "items" then
+		itemCountCache = nil;
+		equippedItemCache = nil;
+		Resolvers.equippedItemCounts = nil;
+		Private.MarkCriteriaSourceChanged("items");
+	end
 end
 
 local function GetWorldMapOverlaysByArtID()
@@ -1063,7 +1079,11 @@ function Resolvers.UpdateExploredWorldMapOverlaysForCurrentMap()
 	end
 
 	local overlaysByArtID = GetWorldMapOverlaysByArtID();
-	return Resolvers.MergeExploredOverlaysForMap(exploredWorldMapOverlayCache, uiMapID, overlaysByArtID);
+	if Resolvers.MergeExploredOverlaysForMap(exploredWorldMapOverlayCache, uiMapID, overlaysByArtID) then
+		Private.MarkCriteriaSourceChanged("exploration");
+		return true;
+	end
+	return false;
 end
 
 local function IsWorldMapOverlayExplored(overlayID)
@@ -1204,45 +1224,123 @@ local function GetFactionStateByID(factionID)
 	};
 end
 
+-- Each header toggle fires UPDATE_FACTION; the bootstrap ignores that many within a second so the scan does not retrigger itself.
+function Resolvers.NoteFactionHeaderToggle()
+	local now = GetTime();
+	if now >= (Resolvers.factionScanUntil or 0) then
+		Resolvers.factionScanEvents = 0;
+	end
+	Resolvers.factionScanEvents = (Resolvers.factionScanEvents or 0) + 1;
+	Resolvers.factionScanUntil = now + 1;
+end
+
+function Resolvers.ConsumeFactionScanEvent()
+	if (Resolvers.factionScanEvents or 0) > 0 and GetTime() < (Resolvers.factionScanUntil or 0) then
+		Resolvers.factionScanEvents = Resolvers.factionScanEvents - 1;
+		return true;
+	end
+	return false;
+end
+
 local function RestoreCollapsedFactionHeaders(collapsedHeaders)
 	for factionIndex = API.GetNumFactions(), 1, -1 do
 		local name, _, _, _, _, _, _, _, isHeader, isCollapsed = API.GetFactionInfo(factionIndex);
 		if name and isHeader and not isCollapsed and collapsedHeaders[name] then
+			Resolvers.NoteFactionHeaderToggle();
 			API.CollapseFactionHeader(factionIndex);
 		end
 	end
 end
 
+function Resolvers.CountFactionStanding(counts, standingID)
+	if not standingID or standingID <= 0 then
+		return;
+	end
+	counts.encountered = counts.encountered + 1;
+	if standingID >= 6 then
+		counts.honored = counts.honored + 1;
+	end
+	if standingID >= 7 then
+		counts.revered = counts.revered + 1;
+	end
+	if standingID >= 8 then
+		counts.exalted = counts.exalted + 1;
+	end
+end
+
+function Resolvers.CountVisibleFactions(counts, seen)
+	local hasCollapsed, complete = false, true;
+	for factionIndex = 1, API.GetNumFactions() do
+		local name, _, standingID, _, _, _, _, _, isHeader, isCollapsed, hasRep, _, _, factionID = API.GetFactionInfo(factionIndex);
+		if not name then
+			complete = false;
+		else
+			if isHeader and isCollapsed then
+				hasCollapsed = true;
+			end
+			if not isHeader or hasRep then
+				if factionID then
+					seen[factionID] = true;
+				else
+					complete = false;
+				end
+				Resolvers.CountFactionStanding(counts, standingID);
+			end
+		end
+	end
+	return hasCollapsed, complete;
+end
+
+-- Each header toggle costs about 20 ms in the client, so between full scans collapsed factions are read by the IDs the last full scan saw.
 local function BuildFactionCountCache()
+	local counts = { honored = 0, revered = 0, exalted = 0, encountered = 0 };
+	local seen = {};
+	local hasCollapsed, complete = Resolvers.CountVisibleFactions(counts, seen);
+	local now = GetTime();
+	if not hasCollapsed then
+		if complete and next(seen) then
+			Resolvers.knownFactionIDs = seen;
+			Resolvers.knownFactionIDsAt = now;
+		end
+		return counts;
+	end
+
+	local known = Resolvers.knownFactionIDs;
+	if complete and known and now - (Resolvers.knownFactionIDsAt or 0) < 300 then
+		for factionID in pairs(known) do
+			if not seen[factionID] then
+				local name, _, standingID, _, _, _, _, _, isHeader, _, hasRep = API.GetFactionInfoByID(factionID);
+				if name and (not isHeader or hasRep) then
+					Resolvers.CountFactionStanding(counts, standingID);
+				end
+			end
+		end
+		for factionID in pairs(seen) do
+			known[factionID] = true;
+		end
+		return counts;
+	end
+
 	local collapsedHeaders = {};
 	local factionIndex = 1;
 	while factionIndex <= API.GetNumFactions() do
 		local name, _, _, _, _, _, _, _, isHeader, isCollapsed = API.GetFactionInfo(factionIndex);
 		if name and isHeader and isCollapsed then
 			collapsedHeaders[name] = true;
+			Resolvers.NoteFactionHeaderToggle();
 			API.ExpandFactionHeader(factionIndex);
 		end
 		factionIndex = factionIndex + 1;
 	end
 
-	local counts = { honored = 0, revered = 0, exalted = 0, encountered = 0 };
-	for factionIndex = 1, API.GetNumFactions() do
-		local name, _, standingID, _, _, _, _, _, isHeader, _, hasRep = API.GetFactionInfo(factionIndex);
-		if name and (not isHeader or hasRep) and standingID and standingID > 0 then
-			counts.encountered = counts.encountered + 1;
-			if standingID >= 6 then
-				counts.honored = counts.honored + 1;
-			end
-			if standingID >= 7 then
-				counts.revered = counts.revered + 1;
-			end
-			if standingID >= 8 then
-				counts.exalted = counts.exalted + 1;
-			end
-		end
-	end
-
+	counts = { honored = 0, revered = 0, exalted = 0, encountered = 0 };
+	seen = {};
+	local stillCollapsed, fullComplete = Resolvers.CountVisibleFactions(counts, seen);
 	RestoreCollapsedFactionHeaders(collapsedHeaders);
+	if fullComplete and not stillCollapsed and next(seen) then
+		Resolvers.knownFactionIDs = seen;
+		Resolvers.knownFactionIDsAt = now;
+	end
 	return counts;
 end
 
@@ -1271,14 +1369,19 @@ local function GetContainerItemCountCompat(bagID, slotID)
 end
 
 local function CountEquippedItemID(itemID)
-	local equippedCount = 0;
-	for inventorySlotID = 1, 19 do
-		if GetInventoryItemID("player", inventorySlotID) == itemID then
-			equippedCount = equippedCount + 1;
+	local equippedCounts = Resolvers.equippedItemCounts;
+	if not equippedCounts then
+		equippedCounts = {};
+		for inventorySlotID = 1, 19 do
+			local equippedItemID = GetInventoryItemID("player", inventorySlotID);
+			if equippedItemID and not Private.IsSecret(equippedItemID) then
+				equippedCounts[equippedItemID] = (equippedCounts[equippedItemID] or 0) + 1;
+			end
 		end
+		Resolvers.equippedItemCounts = equippedCounts;
 	end
 
-	return equippedCount;
+	return equippedCounts[itemID] or 0;
 end
 
 local function CountBagItemID(itemID)
@@ -1315,6 +1418,7 @@ local function GetOwnedItemCount(itemID)
 	if quantity == nil then
 		local bagCount = CountBagItemID(itemID);
 		if bagCount == nil and equippedCount == 0 then
+			Resolvers.evaluationVolatile = true;
 			return nil;
 		end
 		quantity = (bagCount or 0) + equippedCount;
@@ -1383,22 +1487,37 @@ function Resolvers.IsClientRecordableCriteria(criteria)
 	return criteria and not Resolvers.HasCriteriaFlag(criteria, CRITERIA_FLAGS.SERVER_ONLY);
 end
 
+Resolvers.eventOnlyCriteriaTypes = {
+	[CRITERIA_TYPE.GET_KILLED_BY_CREATURE] = true,
+	[CRITERIA_TYPE.WORLD_STATE_UI_VALUE_MODIFIED] = true,
+	[CRITERIA_TYPE.KILL_PLAYER_IN_AREA] = true,
+	[CRITERIA_TYPE.HONORABLE_KILL] = true,
+	[CRITERIA_TYPE.EQUIP_ITEM_IN_SLOT] = true,
+	[CRITERIA_TYPE.KILLING_BLOW_TO_CLASS] = true,
+	[CRITERIA_TYPE.KILLING_BLOW_TO_RACE] = true,
+	[CRITERIA_TYPE.KILLING_BLOW] = true,
+	[CRITERIA_TYPE.KILL_PLAYER_NO_HONOR_CHECK] = true,
+	[CRITERIA_TYPE.KILL_ANY_NPC] = true,
+	[CRITERIA_TYPE.LAND_TARGETED_SPELL] = true,
+};
+
 function Resolvers.IsEventOnlyCriteriaType(criteriaType)
-	return criteriaType == CRITERIA_TYPE.GET_KILLED_BY_CREATURE
-		or criteriaType == CRITERIA_TYPE.WORLD_STATE_UI_VALUE_MODIFIED
-		or criteriaType == CRITERIA_TYPE.KILL_PLAYER_IN_AREA
-		or criteriaType == CRITERIA_TYPE.HONORABLE_KILL
-		or criteriaType == CRITERIA_TYPE.EQUIP_ITEM_IN_SLOT
-		or criteriaType == CRITERIA_TYPE.KILLING_BLOW_TO_CLASS
-		or criteriaType == CRITERIA_TYPE.KILLING_BLOW_TO_RACE
-		or criteriaType == CRITERIA_TYPE.KILLING_BLOW
-		or criteriaType == CRITERIA_TYPE.KILL_PLAYER_NO_HONOR_CHECK
-		or criteriaType == CRITERIA_TYPE.KILL_ANY_NPC
-		or criteriaType == CRITERIA_TYPE.LAND_TARGETED_SPELL;
+	return Resolvers.eventOnlyCriteriaTypes[criteriaType] == true;
 end
 
+Resolvers.perCriteriaProgressCache = setmetatable({}, { __mode = "k" });
+
 function Resolvers.UsesPerCriteriaProgress(criteria)
-	return criteria and ((criteria.modifierTree and criteria.modifierTree ~= 0) or (criteria.startEvent and criteria.startEvent ~= CRITERIA_START_EVENT.NONE) or Resolvers.IsEventOnlyCriteriaType(criteria.type));
+	if not criteria then
+		return criteria;
+	end
+	local cache = Resolvers.perCriteriaProgressCache;
+	local uses = cache[criteria];
+	if uses == nil then
+		uses = ((criteria.modifierTree and criteria.modifierTree ~= 0) or (criteria.startEvent and criteria.startEvent ~= CRITERIA_START_EVENT.NONE) or Resolvers.IsEventOnlyCriteriaType(criteria.type)) and true or false;
+		cache[criteria] = uses;
+	end
+	return uses;
 end
 
 local function GetPlayerFaction()
@@ -1412,20 +1531,28 @@ local function GetPlayerFaction()
 	return nil;
 end
 
+Resolvers.treeFactionRequirement = {};
+
 local function CriteriaTreeAppliesToPlayer(criteriaTree)
-	if not Resolvers.HasCriteriaTreeFlag(criteriaTree, CRITERIA_TREE_FLAGS.TREAT_AS_ALLIANCE) and not Resolvers.HasCriteriaTreeFlag(criteriaTree, CRITERIA_TREE_FLAGS.TREAT_AS_HORDE) then
+	if not criteriaTree then
 		return true;
 	end
-
-	local playerFaction = GetPlayerFaction();
-	if Resolvers.HasCriteriaTreeFlag(criteriaTree, CRITERIA_TREE_FLAGS.TREAT_AS_ALLIANCE) then
-		return playerFaction == FACTION_ALLIANCE;
+	local requirements = Resolvers.treeFactionRequirement;
+	local required = requirements[criteriaTree];
+	if required == nil then
+		if Resolvers.HasCriteriaTreeFlag(criteriaTree, CRITERIA_TREE_FLAGS.TREAT_AS_ALLIANCE) then
+			required = FACTION_ALLIANCE;
+		elseif Resolvers.HasCriteriaTreeFlag(criteriaTree, CRITERIA_TREE_FLAGS.TREAT_AS_HORDE) then
+			required = FACTION_HORDE;
+		else
+			required = false;
+		end
+		requirements[criteriaTree] = required;
 	end
-	if Resolvers.HasCriteriaTreeFlag(criteriaTree, CRITERIA_TREE_FLAGS.TREAT_AS_HORDE) then
-		return playerFaction == FACTION_HORDE;
+	if required == false then
+		return true;
 	end
-
-	return true;
+	return GetPlayerFaction() == required;
 end
 
 -- FACTION_ALLIANCE or FACTION_HORDE when only that faction's achievements use the criteria.
@@ -1478,6 +1605,7 @@ function Resolvers.CheckFactionChange()
 			db.criteria[criteriaID] = nil;
 		end
 	end
+	Private.MarkCriteriaTypeChanged(nil);
 end
 
 function Resolvers.IsAccountWideAchievement(achievementID)
@@ -1491,10 +1619,20 @@ function Resolvers.IsAccountWideAchievement(achievementID)
 	return bit.band(flags, accountWideFlag) == accountWideFlag;
 end
 
+Resolvers.criteriaAccountProgressCache = {};
+
 function Resolvers.CriteriaUsesAccountProgress(criteriaOrID)
 	local criteriaID = type(criteriaOrID) == "table" and criteriaOrID.id or tonumber(criteriaOrID);
-	local achievementID = criteriaID and ACHIEVEMENT_BY_CRITERIA[criteriaID];
-	return Resolvers.IsAccountWideAchievement(achievementID);
+	if criteriaID == nil then
+		return Resolvers.IsAccountWideAchievement(nil);
+	end
+	local cache = Resolvers.criteriaAccountProgressCache;
+	local accountWide = cache[criteriaID];
+	if accountWide == nil then
+		accountWide = Resolvers.IsAccountWideAchievement(ACHIEVEMENT_BY_CRITERIA[criteriaID]);
+		cache[criteriaID] = accountWide;
+	end
+	return accountWide;
 end
 
 Resolvers.criteriaAssetAccountProgressCache = Resolvers.criteriaAssetAccountProgressCache or {};
@@ -1529,18 +1667,26 @@ function Resolvers.CriteriaAssetUsesAccountProgress(criteriaType, assetID)
 end
 
 function Resolvers.GetSavedCriteriaProgress(criteriaOrID)
-	Resolvers.CheckFactionChange();
+	if Resolvers.factionCheckedDB ~= AchievementsCharacterDB then
+		Resolvers.CheckFactionChange();
+	end
 	local criteriaID = type(criteriaOrID) == "table" and criteriaOrID.id or tonumber(criteriaOrID);
 	local useAccountProgress = Resolvers.CriteriaUsesAccountProgress(criteriaOrID);
 	local ownerDB = useAccountProgress and AchievementsDB or AchievementsCharacterDB;
-	ownerDB.criteria = ownerDB.criteria or {};
-	if criteriaID and ownerDB.criteria[criteriaID] and Private.ValidateSavedRecord and not Private.ValidateSavedRecord(ownerDB.criteria[criteriaID], "criteria", criteriaID, useAccountProgress, "quantity", "completed") then
-		ownerDB.criteria[criteriaID] = nil;
+	local saved = ownerDB.criteria;
+	if not saved then
+		saved = {};
+		ownerDB.criteria = saved;
+	end
+	local record = criteriaID and saved[criteriaID];
+	if record and Private.ValidateSavedRecord and not Private.ValidateSavedRecord(record, "criteria", criteriaID, useAccountProgress, "quantity", "completed") then
+		saved[criteriaID] = nil;
+		Private.MarkCriteriaTypeChanged(CRITERIA_DATA[criteriaID] and CRITERIA_DATA[criteriaID].type);
 		if Private.ReportSavedIntegrityFailure then
 			Private.ReportSavedIntegrityFailure("criteria progress");
 		end
 	end
-	return ownerDB.criteria;
+	return saved;
 end
 
 function Resolvers.GetSavedCriteriaAttempts()
@@ -1564,14 +1710,21 @@ function Resolvers.GetSavedCriteriaAssetProgress(criteriaOrType, assetID)
 	end
 
 	local ownerDB = useAccountProgress and AchievementsDB or AchievementsCharacterDB;
-	ownerDB.criteriaAssets = ownerDB.criteriaAssets or {};
-	if criteriaType and ownerDB.criteriaAssets[criteriaType] and ownerDB.criteriaAssets[criteriaType][resolvedAssetID] and Private.ValidateSavedRecord and not Private.ValidateSavedRecord(ownerDB.criteriaAssets[criteriaType][resolvedAssetID], "criteriaAsset", tostring(criteriaType) .. ":" .. tostring(resolvedAssetID), useAccountProgress, "quantity", "completed") then
-		ownerDB.criteriaAssets[criteriaType][resolvedAssetID] = nil;
+	local saved = ownerDB.criteriaAssets;
+	if not saved then
+		saved = {};
+		ownerDB.criteriaAssets = saved;
+	end
+	local typeProgress = criteriaType and saved[criteriaType];
+	local record = typeProgress and typeProgress[resolvedAssetID];
+	if record and Private.ValidateSavedRecord and not Private.ValidateSavedRecord(record, "criteriaAsset", tostring(criteriaType) .. ":" .. tostring(resolvedAssetID), useAccountProgress, "quantity", "completed") then
+		typeProgress[resolvedAssetID] = nil;
+		Private.MarkCriteriaTypeChanged(criteriaType);
 		if Private.ReportSavedIntegrityFailure then
 			Private.ReportSavedIntegrityFailure("criteria asset progress");
 		end
 	end
-	return ownerDB.criteriaAssets;
+	return saved;
 end
 
 function Resolvers.ClearCriteriaAttempt(criteriaID)
@@ -1614,14 +1767,40 @@ function Resolvers.GetBattleStartedAt()
 	return GetServerTime() - math.floor(elapsed + 0.5);
 end
 
+-- Era/TBC: the third value of the one active battlefield is its instance number; Forever returns the team size there, 0 in battlegrounds.
+function Resolvers.GetBattlefieldInstanceNumber()
+	if Achievements.IS_FOREVER or type(GetMaxBattlefieldID) ~= "function" or type(GetBattlefieldStatus) ~= "function" then
+		return nil;
+	end
+	local found;
+	for index = 1, GetMaxBattlefieldID() do
+		local status, _, instanceNumber = GetBattlefieldStatus(index);
+		if status == "active" then
+			if found ~= nil then
+				return nil;
+			end
+			found = not Private.IsSecret(instanceNumber) and type(instanceNumber) == "number" and instanceNumber > 0 and instanceNumber or false;
+		end
+	end
+	return found or nil;
+end
+
+function Resolvers.IsOtherBattleInstance(battleState)
+	local saved, current = tonumber(battleState.instance), Resolvers.GetBattlefieldInstanceNumber();
+	return saved ~= nil and current ~= nil and saved ~= current;
+end
+
 function Resolvers.IsSameBattle(battleState, mapID)
 	local savedStart = tonumber(battleState.startedAt);
 	local startedAt = Resolvers.GetBattleStartedAt();
-	return tonumber(battleState.mapID) == mapID and savedStart ~= nil and startedAt ~= nil and math.abs(startedAt - savedStart) <= 15;
+	return tonumber(battleState.mapID) == mapID and savedStart ~= nil and startedAt ~= nil and math.abs(startedAt - savedStart) <= 15 and not Resolvers.IsOtherBattleInstance(battleState);
 end
 
--- Proof of another battle: the saved one ended, starts minutes apart (run time can freeze on the final scoreboard), no winner yet.
+-- Proof of another battle: another instance number, or the saved one ended, starts minutes apart (run time can freeze on the final scoreboard), no winner yet.
 function Resolvers.IsNewBattle(battleState, mapID)
+	if tonumber(battleState.mapID) == mapID and Resolvers.IsOtherBattleInstance(battleState) then
+		return true;
+	end
 	local savedStart = tonumber(battleState.startedAt);
 	local startedAt = Resolvers.GetBattleStartedAt();
 	if battleState.decided ~= true or tonumber(battleState.mapID) ~= mapID or not savedStart or not startedAt or math.abs(startedAt - savedStart) <= 180 then
@@ -1645,7 +1824,11 @@ function Resolvers.ResetCriteriaProgress(criteriaID)
 		return false;
 	end
 
-	Resolvers.GetSavedCriteriaProgress(criteriaID)[criteriaID] = nil;
+	local savedProgress = Resolvers.GetSavedCriteriaProgress(criteriaID);
+	if savedProgress[criteriaID] ~= nil then
+		savedProgress[criteriaID] = nil;
+		Private.MarkCriteriaTypeChanged(CRITERIA_DATA[criteriaID] and CRITERIA_DATA[criteriaID].type);
+	end
 	Resolvers.ClearCriteriaAttempt(criteriaID);
 	return true;
 end
@@ -1836,29 +2019,35 @@ local function BuildResult(completed, quantity, requiredQuantity, characterName,
 	};
 end
 
+-- Validating getters only on an existing record: on a miss they would just create empty tables.
 local function GetSavedProgressRecord(criteria)
 	if not criteria then
 		return nil;
 	end
+	if Resolvers.factionCheckedDB ~= AchievementsCharacterDB then
+		Resolvers.CheckFactionChange();
+	end
 
+	local ownerDB = Resolvers.CriteriaUsesAccountProgress(criteria) and AchievementsDB or AchievementsCharacterDB;
 	-- Gated criteria record progress per-criterion (RecordCriteriaEvent)
 	-- so prefer the per-criterion bucket; otherwise the shared per-asset
 	-- bucket from an ungated sibling would shadow real progress.
-	if Resolvers.UsesPerCriteriaProgress(criteria) then
-		local perCriteria = Resolvers.GetSavedCriteriaProgress(criteria)[criteria.id];
-		if perCriteria then
-			return perCriteria;
+	if not Resolvers.UsesPerCriteriaProgress(criteria) then
+		local savedAssets = ownerDB.criteriaAssets;
+		local typeProgress = savedAssets and savedAssets[criteria.type];
+		if typeProgress and typeProgress[tonumber(criteria.asset) or 0] ~= nil then
+			local criteriaTypeProgress = Resolvers.GetSavedCriteriaAssetProgress(criteria)[criteria.type];
+			if criteriaTypeProgress and criteria.asset and criteria.asset ~= 0 and criteriaTypeProgress[criteria.asset] then
+				return criteriaTypeProgress[criteria.asset];
+			end
 		end
-		return nil;
 	end
 
-	local criteriaAssetProgress = Resolvers.GetSavedCriteriaAssetProgress(criteria);
-	local criteriaTypeProgress = criteriaAssetProgress[criteria.type];
-	if criteriaTypeProgress and criteria.asset and criteria.asset ~= 0 and criteriaTypeProgress[criteria.asset] then
-		return criteriaTypeProgress[criteria.asset];
+	local saved = ownerDB.criteria;
+	if saved and saved[criteria.id] ~= nil then
+		return Resolvers.GetSavedCriteriaProgress(criteria)[criteria.id] or nil;
 	end
-
-	return Resolvers.GetSavedCriteriaProgress(criteria)[criteria.id];
+	return nil;
 end
 
 local function ResolveSavedProgress(context)
@@ -1889,14 +2078,23 @@ local function GetCompletedQuestLookup()
 	local completedQuests = {};
 	API.GetQuestsCompleted(completedQuests);
 	completedQuestLookupCache = completedQuests;
+	-- Empty means the list has not arrived yet (Forever's wrapper also returns one on failure): ask per quest then.
+	Resolvers.completedQuestLookupFilled = next(completedQuests) ~= nil;
+	Resolvers.questCountCache = nil;
 	return completedQuestLookupCache;
 end
 
 local function IsQuestCompleted(questID, completedQuestLookup)
-	if completedQuestLookup and completedQuestLookup[questID] then
-		return true;
+	if completedQuestLookup then
+		if completedQuestLookup[questID] then
+			return true;
+		end
+		if completedQuestLookup == completedQuestLookupCache and Resolvers.completedQuestLookupFilled then
+			return false;
+		end
 	end
 
+	Resolvers.evaluationVolatile = true;
 	return C_QuestLog.IsQuestFlaggedCompleted(questID) == true;
 end
 
@@ -1906,11 +2104,25 @@ local function CountCompletedQuestIDs(questIDs)
 	end
 
 	local completedQuestLookup = GetCompletedQuestLookup();
+	local countCache;
+	if completedQuestLookup and completedQuestLookup == completedQuestLookupCache and Resolvers.completedQuestLookupFilled then
+		countCache = Resolvers.questCountCache;
+		if not countCache then
+			countCache = {};
+			Resolvers.questCountCache = countCache;
+		end
+		if countCache[questIDs] then
+			return countCache[questIDs];
+		end
+	end
 	local completedCount = 0;
 	for _, questID in ipairs(questIDs) do
 		if IsQuestCompleted(questID, completedQuestLookup) then
 			completedCount = completedCount + 1;
 		end
+	end
+	if countCache then
+		countCache[questIDs] = completedCount;
 	end
 
 	return completedCount;
@@ -1921,10 +2133,19 @@ local function CountAllCompletedQuests()
 	if not completedQuestLookup then
 		return nil;
 	end
+	local countCache = Resolvers.questCountCache;
+	if countCache and countCache.all and completedQuestLookup == completedQuestLookupCache then
+		return countCache.all;
+	end
 
 	local completedCount = 0;
 	for questID in pairs(completedQuestLookup) do
 		completedCount = completedCount + 1;
+	end
+	if completedQuestLookup == completedQuestLookupCache then
+		countCache = countCache or {};
+		Resolvers.questCountCache = countCache;
+		countCache.all = completedCount;
 	end
 
 	return completedCount;
@@ -2788,9 +3009,9 @@ function Resolvers.GetActiveBattlefieldMapID()
 		return nil;
 	end
 	for battlefieldIndex = 1, maxBattlefields do
-		local ok, status, mapName, instanceID = pcall(statusGetter, battlefieldIndex);
+		local ok, status, mapName = pcall(statusGetter, battlefieldIndex);
 		if ok and status == "active" then
-			local mapID = Resolvers.ResolveWorldStateMapID(instanceID) or Resolvers.GetWorldStateMapIDFromName(mapName);
+			local mapID = Resolvers.GetWorldStateMapIDFromName(mapName);
 			if mapID then
 				return mapID;
 			end
@@ -3440,7 +3661,7 @@ local function RecordUsedItemID(itemID)
 	Resolvers.RecordCriteriaStart(CRITERIA_START_EVENT.USE_ITEM, itemID);
 	Resolvers.IncrementCriteriaAssetProgress(CRITERIA_TYPE.USE_ITEM, itemID, 1, nil, GetProgressCharacterName());
 	RecordCriteriaEvent(CRITERIA_TYPE.USE_ITEM, itemID, { itemID = itemID }, "use-item-" .. tostring(itemID));
-	ScheduleItemUseCriteriaRefresh();
+	Resolvers.ScheduleCriteriaTypesRefresh(Resolvers.MarkCriteriaRefreshType(nil, CRITERIA_TYPE.USE_ITEM), true, 0.15, "use-item");
 	return true;
 end
 
@@ -3603,8 +3824,9 @@ local function RecordBattlegroundWin()
 	end
 
 	local battleState = Resolvers.GetBattleState();
-	if tonumber(battleState.mapID) == instanceMapID and not battleState.startedAt then
-		battleState.startedAt = Resolvers.GetBattleStartedAt();
+	if tonumber(battleState.mapID) == instanceMapID then
+		battleState.startedAt = battleState.startedAt or Resolvers.GetBattleStartedAt();
+		battleState.instance = battleState.instance or Resolvers.GetBattlefieldInstanceNumber();
 	end
 
 	local winner = GetBattlefieldWinner();
@@ -3743,8 +3965,18 @@ do
 		return first ~= nil and first == string.lower(b):match(pattern);
 	end
 
+	-- Saved as well, so a reload during the duel keeps the opponent.
 	local function NoteDuelOpponent(name)
 		duelState.opponent, duelState.opponentAt = NormalizeDuelName(name), GetTime();
+		AchievementsCharacterDB.duelOpponent = duelState.opponent and { name = duelState.opponent, at = GetServerTime() } or nil;
+	end
+
+	local function RestoreDuelOpponent()
+		local saved = AchievementsCharacterDB.duelOpponent;
+		local age = type(saved) == "table" and GetServerTime() - (tonumber(saved.at) or 0);
+		if not duelState.opponent and age and age >= 0 and age <= DUEL_OPPONENT_WINDOW and type(saved.name) == "string" then
+			duelState.opponent, duelState.opponentAt = saved.name, GetTime() - age;
+		end
 	end
 
 	local function CreditDuelOutcome(criteriaType)
@@ -3782,6 +4014,8 @@ do
 
 	-- DUEL_FINISHED reaches only the two duelists, on a result, a forfeit or a cancelled request.
 	function Resolvers.RecordDuelFinished()
+		RestoreDuelOpponent();
+		AchievementsCharacterDB.duelOpponent = nil;
 		local now = GetTime();
 		local opponent = duelState.opponent and now - duelState.opponentAt <= DUEL_OPPONENT_WINDOW and duelState.opponent or nil;
 		local pending, creditedAt = duelState.pending, duelState.creditedAt;
@@ -3800,6 +4034,7 @@ do
 		if Private.IsSecret(message) or type(message) ~= "string" or message == "" then
 			return false;
 		end
+		RestoreDuelOpponent();
 		for _, outcomePattern in ipairs(GetDuelOutcomePatterns()) do
 			local captures = { message:match(outcomePattern.pattern) };
 			if captures[1] and captures[2] then
@@ -3874,6 +4109,7 @@ local function RecordBattlegroundParticipation(isReloadingUi, isInitialLogin)
 			end
 			battleState.mapID, battleState.startedAt = instanceMapID, Resolvers.GetBattleStartedAt();
 		end
+		battleState.instance = sameBattle and battleState.instance or Resolvers.GetBattlefieldInstanceNumber();
 		-- Back from a reconnect into another battle, or a 1.2.2 state with no read yet: the first read is the baseline.
 		if not sameBattle or battleState.objectivesFrom ~= nil then
 			battleState.objectives, battleState.objectivesCheckUntil, battleState.objectivesFrom = nil, nil, nil;
@@ -3892,7 +4128,7 @@ local function RecordBattlegroundParticipation(isReloadingUi, isInitialLogin)
 			local knownStart = tonumber(battleState.startedAt) ~= nil;
 			Resolvers.ResetBattleScopedCriteria(instanceMapID);
 			Resolvers.ResumeBattleScopedCriteria(instanceMapID, nil, true);
-			battleState.startedAt = Resolvers.GetBattleStartedAt();
+			battleState.startedAt, battleState.instance = Resolvers.GetBattleStartedAt(), Resolvers.GetBattlefieldInstanceNumber();
 			Resolvers.ResetBattleObjectives(battleState);
 			-- With no earlier start the mismatch does not prove a new battle: the first read is the baseline.
 			if not knownStart then
@@ -3905,7 +4141,7 @@ local function RecordBattlegroundParticipation(isReloadingUi, isInitialLogin)
 		Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.LEAVE_BATTLEGROUND, lastBattlegroundMapID);
 	end
 	recentBattlegroundWinMapID = nil;
-	AchievementsCharacterDB.battleState = { mapID = instanceMapID, startedAt = Resolvers.GetBattleStartedAt(), open = {} };
+	AchievementsCharacterDB.battleState = { mapID = instanceMapID, startedAt = Resolvers.GetBattleStartedAt(), instance = Resolvers.GetBattlefieldInstanceNumber(), open = {} };
 	Resolvers.ResetBattleObjectives(AchievementsCharacterDB.battleState);
 	Resolvers.ResetBattleScopedCriteria(instanceMapID);
 	Resolvers.RecordCriteriaStart(CRITERIA_START_EVENT.START_BATTLEGROUND, instanceMapID);
@@ -4310,26 +4546,23 @@ function Resolvers.RecordDailyQuestResetCheck()
 	return false;
 end
 
+-- Player auras as of the last UNIT_AURA; the bootstrap drops it on every player UNIT_AURA.
+function Resolvers.GetPlayerAuraSnapshot()
+	local snapshot = Resolvers.playerAuraSnapshot;
+	if not snapshot then
+		snapshot = Resolvers.BuildPlayerAuraSnapshot("player");
+		Resolvers.playerAuraSnapshot = snapshot;
+	end
+	return snapshot;
+end
+
 function Resolvers.PlayerHasAuraSpell(spellID)
 	spellID = tonumber(spellID) or 0;
 	if spellID == 0 or not API.UnitAura then
 		return nil;
 	end
 
-	for filterIndex = 1, 2 do
-		local filter = filterIndex == 1 and "HELPFUL" or "HARMFUL";
-		for auraIndex = 1, 40 do
-			local name, _, _, _, _, _, _, _, _, auraSpellID = API.UnitAura("player", auraIndex, filter);
-			if not Private.IsSecret(name) and not name then
-				break;
-			end
-			if not Private.IsSecret(auraSpellID) and auraSpellID == spellID then
-				return true;
-			end
-		end
-	end
-
-	return false;
+	return Resolvers.GetPlayerAuraSnapshot().spellIDs[spellID] == true;
 end
 
 function Resolvers.GetNumPlayerTalentGroups()
@@ -4446,6 +4679,9 @@ local function BuildSoulOfIronFailureAuraNameLookup()
 end
 
 local function PlayerHasAnyAuraSpellOrName(spellIDs, cacheField, buildNameLookup, auraSnapshot)
+	if not auraSnapshot and API.UnitAura then
+		auraSnapshot = Resolvers.GetPlayerAuraSnapshot();
+	end
 	if auraSnapshot then
 		local auraSpellIDs = auraSnapshot.spellIDs or {};
 		for _, spellID in ipairs(spellIDs) do
@@ -4561,6 +4797,10 @@ function Resolvers.ResolveSpecialAchievementState(achievementID)
 end
 
 Achievements.ResolveSpecialAchievementState = Resolvers.ResolveSpecialAchievementState;
+
+function Resolvers.IsSpecialAchievementID(achievementID)
+	return SOUL_OF_IRON_TRACKER_ACHIEVEMENTS[achievementID] ~= nil or achievementID == 16433 or SOUL_OF_IRON_ACHIEVEMENT_BOSS_NPCS[achievementID] ~= nil or SPECIAL_TITLE_ACHIEVEMENTS[achievementID] ~= nil;
+end
 
 local NAXXRAMAS_MAP_ID = 533;
 local NAXXRAMAS_BOSS_TOKENS = {
@@ -4704,7 +4944,12 @@ function Resolvers.RecordSoulOfIronNaxxRaidDeath()
 end
 
 function Resolvers.RecordSoulOfIronNaxxCombatLog(subevent, sourceGUID, sourceFlags, destGUID, destFlags)
-	if not IsCurrentNaxxramas() then
+	local instanceMapID = Resolvers.cachedInstanceMapID;
+	if instanceMapID == nil then
+		if not IsCurrentNaxxramas() then
+			return false;
+		end
+	elseif instanceMapID ~= NAXXRAMAS_MAP_ID then
 		return false;
 	end
 
@@ -4714,7 +4959,8 @@ function Resolvers.RecordSoulOfIronNaxxCombatLog(subevent, sourceGUID, sourceFla
 	if bossToken then
 		Private.state = Private.state or {};
 		Private.state.soulOfIronNaxxBossActive = { token = bossToken, lastSeen = Resolvers.GetNow() };
-		if Resolvers.PlayerHasSoulOfIron() == true then
+		-- Aura state kept by RecordPlayerAuraCriteria; nil (not yet seen) opens no attempt.
+		if Private.state.lastSoulOfIronAura == true then
 			GetSoulOfIronNaxxAttempt(true);
 		end
 	end
@@ -4739,6 +4985,7 @@ function Resolvers.RecordPlayerAuraCriteria(unit)
 	Private.state.criteriaAuraStates = Private.state.criteriaAuraStates or {};
 	local auraStates = Private.state.criteriaAuraStates;
 	local auraSnapshot = Resolvers.BuildPlayerAuraSnapshot("player");
+	Resolvers.playerAuraSnapshot = auraSnapshot;
 	local auraSpellIDs = auraSnapshot.spellIDs or {};
 	local auraCriteria = Resolvers.GetAuraCriteriaCache();
 	AchievementsCharacterDB = AchievementsCharacterDB or {};
@@ -4942,21 +5189,35 @@ function Resolvers.ResolveCurrencyGained(context)
 	return BuildResult(quantity >= requiredQuantity, quantity, requiredQuantity, nil, "currency-gained");
 end
 
+function Resolvers.GetCurrencyCriteriaAssets()
+	if Resolvers.currencyCriteriaAssets then
+		return Resolvers.currencyCriteriaAssets;
+	end
+	local assets, listed = {}, {};
+	for _, criteria in pairs(CRITERIA_DATA) do
+		if Resolvers.IsClientRecordableCriteria(criteria) and criteria.type == CRITERIA_TYPE.CURRENCY_GAINED and criteria.asset and criteria.asset ~= 0 and not listed[criteria.asset] then
+			listed[criteria.asset] = true;
+			assets[#assets + 1] = criteria.asset;
+		end
+	end
+	table.sort(assets);
+	Resolvers.currencyCriteriaAssets = assets;
+	return assets;
+end
+
 function Resolvers.RecordCurrencyScan()
 	AchievementsCharacterDB = AchievementsCharacterDB or {};
 	AchievementsCharacterDB.currencyLastSeen = AchievementsCharacterDB.currencyLastSeen or {};
 	local seen = AchievementsCharacterDB.currencyLastSeen;
 	local recorded = false;
 
-	for _, criteria in pairs(CRITERIA_DATA) do
-		if Resolvers.IsClientRecordableCriteria(criteria) and criteria.type == CRITERIA_TYPE.CURRENCY_GAINED and criteria.asset and criteria.asset ~= 0 then
-			local quantity = Resolvers.GetCurrencyQuantity(criteria.asset);
-			if quantity ~= nil then
-				local previous = seen[criteria.asset];
-				seen[criteria.asset] = quantity;
-				if previous ~= nil and quantity > previous then
-					recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.CURRENCY_GAINED, criteria.asset, quantity - previous, { currencyID = criteria.asset }, "currency-" .. tostring(criteria.asset)) or recorded;
-			end
+	for _, currencyID in ipairs(Resolvers.GetCurrencyCriteriaAssets()) do
+		local quantity = Resolvers.GetCurrencyQuantity(currencyID);
+		if quantity ~= nil then
+			local previous = seen[currencyID];
+			seen[currencyID] = quantity;
+			if previous ~= nil and quantity > previous then
+				recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.CURRENCY_GAINED, currencyID, quantity - previous, { currencyID = currencyID }, "currency-" .. tostring(currencyID)) or recorded;
 			end
 		end
 	end
@@ -5224,7 +5485,7 @@ function Resolvers.RecordLootWindowCriteria(event)
 	state.lootWindowCounted = true;
 	state.lootWindowSerial = (state.lootWindowSerial or 0) + 1;
 
-	local recorded = false;
+	local refreshTypes;
 	local lootContexts = {};
 	local seenObjectIDs = {};
 	for slot = 1, numSlots do
@@ -5235,27 +5496,29 @@ function Resolvers.RecordLootWindowCriteria(event)
 		local objectID = Resolvers.GetGameObjectIDFromGUID((GetLootSourceInfo(slot)));
 		if objectID and not seenObjectIDs[objectID] then
 			seenObjectIDs[objectID] = true;
-			recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.USE_GAME_OBJECT, objectID, 1, { objectID = objectID }, "loot-object-" .. tostring(objectID)) or recorded;
-			if fishing then
-				recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.CATCH_FISH_IN_POOL, objectID, 1, { objectID = objectID }, "fish-pool-" .. tostring(objectID)) or recorded;
+			if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.USE_GAME_OBJECT, objectID, 1, { objectID = objectID }, "loot-object-" .. tostring(objectID)) then
+				refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.USE_GAME_OBJECT);
+			end
+			if fishing and Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.CATCH_FISH_IN_POOL, objectID, 1, { objectID = objectID }, "fish-pool-" .. tostring(objectID)) then
+				refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.CATCH_FISH_IN_POOL);
 			end
 		end
 	end
 
 	local disenchantAt = state.lastDisenchantCastAt;
 	if fishing then
-		recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION, 3, 1, lootContexts[1] or {}, "loot-fishing-" .. tostring(state.lootWindowSerial)) or recorded;
+		if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION, 3, 1, lootContexts[1] or {}, "loot-fishing-" .. tostring(state.lootWindowSerial)) then
+			refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION);
+		end
 	elseif disenchantAt and disenchantAt ~= state.lastDisenchantAcquisitionAt and Resolvers.GetNow() - disenchantAt <= 10 then
 		state.lastDisenchantAcquisitionAt = disenchantAt;
-		recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION, 4, 1, lootContexts[1] or {}, "loot-disenchant-" .. tostring(disenchantAt)) or recorded;
+		if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION, 4, 1, lootContexts[1] or {}, "loot-disenchant-" .. tostring(disenchantAt)) then
+			refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION);
+		end
 	end
 
-	if recorded and Achievements.ScheduleCriteriaRefresh then
-		Achievements.ScheduleCriteriaRefresh(true, 0.25, "loot");
-	elseif recorded and Achievements.RefreshCriteriaAchievements then
-		Achievements.RefreshCriteriaAchievements(true);
-	end
-	return recorded;
+	Resolvers.ScheduleCriteriaTypesRefresh(refreshTypes, true, 0.25, "loot");
+	return refreshTypes ~= nil;
 end
 
 function Resolvers.BuildChatFormatPattern(formatText, rolesByArgument)
@@ -5424,10 +5687,8 @@ function Resolvers.RecordLootRollCriteria(message)
 		rollValue = rollValue,
 		itemText = itemText,
 	}, "loot-roll-" .. key);
-	if recorded and Achievements.ScheduleCriteriaRefresh then
-		Achievements.ScheduleCriteriaRefresh(true, 0.25, "loot-roll");
-	elseif recorded and Achievements.RefreshCriteriaAchievements then
-		Achievements.RefreshCriteriaAchievements(true);
+	if recorded then
+		Resolvers.ScheduleCriteriaTypesRefresh(Resolvers.MarkCriteriaRefreshType(nil, criteriaType), true, 0.25, "loot-roll");
 	end
 	return recorded;
 end
@@ -5610,7 +5871,7 @@ function Resolvers.ScheduleLootedItemBackfill()
 			return;
 		end
 		if Achievements.ClearCharacterScanCache then
-			Achievements.ClearCharacterScanCache();
+			Achievements.ClearCharacterScanCache("items");
 		end
 		if Resolvers.BackfillLootedItems() and Achievements.ScheduleCriteriaRefresh then
 			Achievements.ScheduleCriteriaRefresh(true, 0.35, "loot-backfill");
@@ -5647,26 +5908,33 @@ function Resolvers.RecordLootAcquisitionCriteria(message)
 		return false;
 	end
 	local recorded = Resolvers.RecordLootRollCriteria(message);
+	local refreshTypes;
 	local itemText, looted, count = Resolvers.ParseSelfLootMessage(message);
 	if itemText then
 		for itemLink in string.gmatch(itemText, "|Hitem:[^|]+|h%[[^%]]+%]|h") do
 			local ctx = Resolvers.BuildLootItemContext(itemLink);
-			recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.ACQUIRE_ITEM, 0, 1, ctx, "acquire-item-any-" .. itemLink) or recorded;
-			if looted then
-				recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.LOOT_ITEM, 0, 1, ctx, "loot-item-any-" .. itemLink) or recorded;
-				recorded = Resolvers.RecordLootedItem(ctx.itemID, count) or recorded;
-				recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.LOOT_ANY_ITEM, 0, 1, ctx, "loot-any-item-" .. itemLink) or recorded;
+			if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.ACQUIRE_ITEM, 0, 1, ctx, "acquire-item-any-" .. itemLink) then
+				refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.ACQUIRE_ITEM);
 			end
-			recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.OBTAIN_ANY_ITEM, 0, 1, ctx, "obtain-any-item-" .. itemLink) or recorded;
+			if looted then
+				if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.LOOT_ITEM, 0, 1, ctx, "loot-item-any-" .. itemLink) then
+					refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.LOOT_ITEM);
+				end
+				if Resolvers.RecordLootedItem(ctx.itemID, count) then
+					refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.LOOT_ITEM);
+				end
+				if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.LOOT_ANY_ITEM, 0, 1, ctx, "loot-any-item-" .. itemLink) then
+					refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.LOOT_ANY_ITEM);
+				end
+			end
+			if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.OBTAIN_ANY_ITEM, 0, 1, ctx, "obtain-any-item-" .. itemLink) then
+				refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.OBTAIN_ANY_ITEM);
+			end
 		end
 	end
 
-	if recorded and Achievements.ScheduleCriteriaRefresh then
-		Achievements.ScheduleCriteriaRefresh(true, 0.25, "loot");
-	elseif recorded and Achievements.RefreshCriteriaAchievements then
-		Achievements.RefreshCriteriaAchievements(true);
-	end
-	return recorded;
+	Resolvers.ScheduleCriteriaTypesRefresh(refreshTypes, true, 0.25, "loot");
+	return recorded or refreshTypes ~= nil;
 end
 
 function Resolvers.RecordMoneyCriteria(criteriaType, amount, source)
@@ -5675,10 +5943,8 @@ function Resolvers.RecordMoneyCriteria(criteriaType, amount, source)
 		return false;
 	end
 	local recorded = Resolvers.RecordCriteriaProgress(criteriaType, 0, amount, { money = amount }, source or ("money-" .. tostring(criteriaType)));
-	if recorded and Achievements.ScheduleCriteriaRefresh then
-		Achievements.ScheduleCriteriaRefresh(true, 0.25, source or ("money-" .. tostring(criteriaType)));
-	elseif recorded and Achievements.RefreshCriteriaAchievements then
-		Achievements.RefreshCriteriaAchievements(true);
+	if recorded then
+		Resolvers.ScheduleCriteriaTypesRefresh(Resolvers.MarkCriteriaRefreshType(nil, criteriaType), true, 0.25, source or ("money-" .. tostring(criteriaType)));
 	end
 	return recorded;
 end
@@ -6173,6 +6439,9 @@ function Resolvers.HookSimpleActionCriteria()
 	Resolvers.HookGlobalFunction("TakeInboxItem", function(index)
 		Resolvers.RecordMailboxAuctionCriteria(index);
 	end);
+	Resolvers.HookGlobalFunction("AutoLootMailItem", function(index)
+		Resolvers.RecordMailboxAuctionCriteria(index);
+	end);
 	if not Resolvers.HookGlobalFunction("ConfirmSummon", function()
 		Resolvers.RecordSimpleCriteria(CRITERIA_TYPE.ACCEPT_SUMMON, "accept-summon");
 	end) then
@@ -6226,8 +6495,26 @@ local function GetCriteriaAssetsByType(criteriaType)
 	return criteriaAssetsByType[criteriaType] or {};
 end
 
+-- The player's GUID never changes within a session.
+function Resolvers.GetPlayerGUID()
+	local playerGUID = Resolvers.playerGUID;
+	if not playerGUID then
+		playerGUID = UnitGUID("player");
+		if Private.IsSecret(playerGUID) then
+			return nil;
+		end
+		Resolvers.playerGUID = playerGUID;
+	end
+	return playerGUID;
+end
+
+function Resolvers.UpdateCachedInstanceMap()
+	local _, _, _, _, _, _, _, instanceMapID = GetInstanceInfo();
+	Resolvers.cachedInstanceMapID = not Private.IsSecret(instanceMapID) and tonumber(instanceMapID) or nil;
+end
+
 local function SourceIsPlayerControlled(sourceGUID, sourceFlags)
-	if sourceGUID and sourceGUID == UnitGUID("player") then
+	if sourceGUID and sourceGUID == Resolvers.GetPlayerGUID() then
 		return true;
 	end
 
@@ -6245,7 +6532,7 @@ local function SourceIsPlayerGroup(sourceGUID, sourceFlags)
 end
 
 local function DestIsPlayer(destGUID, destFlags)
-	if destGUID and destGUID == UnitGUID("player") then
+	if destGUID and destGUID == Resolvers.GetPlayerGUID() then
 		return true;
 	end
 
@@ -6334,12 +6621,33 @@ function Resolvers.GetTargetFactCache()
 	return Private.state.targetFacts;
 end
 
+-- Past 500 entries, drop facts older than the 60 s that GetCachedTargetFacts still accepts.
+function Resolvers.NoteTargetFactAdded(cache)
+	local count = (Resolvers.targetFactCount or 0) + 1;
+	if count > 500 then
+		local now = Resolvers.GetNow();
+		count = 1;
+		for guid, facts in pairs(cache) do
+			if facts.at and (now - facts.at) > 60 then
+				cache[guid] = nil;
+			else
+				count = count + 1;
+			end
+		end
+	end
+	Resolvers.targetFactCount = count;
+end
+
 function Resolvers.CacheTargetFacts(guid, unit, flags, creatureID)
 	if Private.IsSecret(guid) or not guid or guid == "" then
 		return nil;
 	end
 	local cache = Resolvers.GetTargetFactCache();
-	local facts = cache[guid] or {};
+	local facts = cache[guid];
+	if not facts then
+		Resolvers.NoteTargetFactAdded(cache);
+		facts = {};
+	end
 	facts.at = Resolvers.GetNow();
 	facts.guid = guid;
 	facts.flags = flags or facts.flags;
@@ -6402,6 +6710,9 @@ end
 local function ResolveUnitTokenForGUID(targetGUID)
 	if Private.IsSecret(targetGUID) or not targetGUID or targetGUID == "" then
 		return nil;
+	end
+	if targetGUID == Resolvers.GetPlayerGUID() then
+		return "player";
 	end
 	local function matches(token)
 		if not UnitExists(token) then
@@ -7898,8 +8209,24 @@ RecordCriteriaEvent = function(criteriaType, assetID, ctx, dedupeKey, amount)
 
 	if dedupeKey then
 		local key = criteriaType .. ":" .. tostring(assetID) .. ":" .. tostring(dedupeKey);
-		if recentCriteriaEvents[key] and now - recentCriteriaEvents[key] < CRITERIA_EVENT_DEDUPE_WINDOW then
+		local lastAt = recentCriteriaEvents[key];
+		if lastAt and now - lastAt < CRITERIA_EVENT_DEDUPE_WINDOW then
 			return false;
+		end
+		if not lastAt then
+			-- Keys past the dedupe window are never read again; sweep them once the table grows.
+			local count = (Resolvers.recentCriteriaEventCount or 0) + 1;
+			if count > 500 then
+				count = 1;
+				for otherKey, at in pairs(recentCriteriaEvents) do
+					if now - at >= CRITERIA_EVENT_DEDUPE_WINDOW then
+						recentCriteriaEvents[otherKey] = nil;
+					else
+						count = count + 1;
+					end
+				end
+			end
+			Resolvers.recentCriteriaEventCount = count;
 		end
 		recentCriteriaEvents[key] = now;
 	end
@@ -8282,16 +8609,20 @@ local function HandleCombatLogCriteria()
 	-- of lines per second for unrelated actors, so bail before any context
 	-- building to keep stutters down. Flag affiliation can occasionally be unset
 	-- for the player while the GUID still matches, so keep a GUID fallback.
-	local sourceMask = bit.bor(
-		COMBATLOG_OBJECT_AFFILIATION_MINE or 0x00000001,
-		COMBATLOG_OBJECT_AFFILIATION_PARTY or 0x00000002,
-		COMBATLOG_OBJECT_AFFILIATION_RAID or 0x00000004
-	);
+	local sourceMask = Resolvers.combatSourceMask;
+	if not sourceMask then
+		sourceMask = bit.bor(
+			COMBATLOG_OBJECT_AFFILIATION_MINE or 0x00000001,
+			COMBATLOG_OBJECT_AFFILIATION_PARTY or 0x00000002,
+			COMBATLOG_OBJECT_AFFILIATION_RAID or 0x00000004
+		);
+		Resolvers.combatSourceMask = sourceMask;
+	end
 	local destMask = COMBATLOG_OBJECT_AFFILIATION_MINE or 0x00000001;
 	local relevant = (sourceFlags and bit.band(sourceFlags, sourceMask) ~= 0)
 		or (destFlags and bit.band(destFlags, destMask) ~= 0);
 	if not relevant then
-		local playerGUID = UnitGUID("player");
+		local playerGUID = Resolvers.GetPlayerGUID();
 		relevant = playerGUID ~= nil and (sourceGUID == playerGUID or destGUID == playerGUID);
 	end
 	if not relevant then
@@ -8336,7 +8667,8 @@ local function HandleCombatLogCriteria()
 		end
 	end
 
-	if SourceIsPlayerControlled(sourceGUID, sourceFlags) then
+	-- A miss still builds the context: it caches the target's facts for a later kill.
+	if ((damageAmount and damageAmount > 0) or (healingAmount and healingAmount > 0) or (subevent and string.sub(subevent, -7) == "_MISSED")) and SourceIsPlayerControlled(sourceGUID, sourceFlags) then
 		local ctx = BuildKillCombatContext(sourceGUID, sourceFlags, destGUID, destFlags, GetCreatureIDFromGUID(destGUID));
 		if damageAmount and damageAmount > 0 then
 			if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.DAMAGE_DEALT, 0, damageAmount, ctx, nil) then
@@ -8737,10 +9069,11 @@ local function ResolveCriteriaLeaf(context)
 		end
 		return BuildResult(false, 0, context.requiredQuantity or GetRequiredQuantity(context.criteriaTree), nil, "missing-criteria");
 	end
-	if Resolvers.HasCriteriaFlag(criteria, CRITERIA_FLAGS.SERVER_ONLY) then
+	if bit.band(criteria.flags or 0, CRITERIA_FLAGS.SERVER_ONLY) == CRITERIA_FLAGS.SERVER_ONLY then
 		return ResolveSavedProgress(context);
 	end
-	if not Resolvers.CriteriaAttemptActive(criteria) then
+	local startEvent = criteria.startEvent;
+	if startEvent and startEvent ~= CRITERIA_START_EVENT.NONE and not Resolvers.CriteriaAttemptActive(criteria) then
 		return BuildResult(false, 0, context.requiredQuantity or GetRequiredQuantity(context.criteriaTree), nil, "criteria-not-started");
 	end
 
@@ -8776,26 +9109,6 @@ local function ResolveChildCriteriaTree(context, criteriaTreeID)
 	return ResolveCriteriaTree(BuildChildContext(context, criteriaTreeID));
 end
 
-local function ResolveEligibleChildren(context)
-	local childIDs = CRITERIA_TREE_CHILDREN[context.criteriaTreeID];
-	local childResults = {};
-	if not childIDs or #childIDs == 0 then
-		return childResults;
-	end
-
-	for _, childID in ipairs(childIDs) do
-		local childResult = ResolveChildCriteriaTree(context, childID);
-		if childResult and childResult.eligible ~= false then
-			childResults[#childResults + 1] = {
-				criteriaTree = CRITERIA_TREE_DATA[childID],
-				result = childResult,
-			};
-		end
-	end
-
-	return childResults;
-end
-
 local function GetRequiredChildCount(context, childCount, defaultToAll)
 	local requiredQuantity = context.criteriaTree and context.criteriaTree.amount or 0;
 	if requiredQuantity <= 0 then
@@ -8811,19 +9124,24 @@ local function GetRequiredChildCount(context, childCount, defaultToAll)
 end
 
 local function ResolveCompletedChildCount(context, requireAllChildren, source)
-	local childResults = ResolveEligibleChildren(context);
-	if #childResults == 0 then
+	local childIDs = CRITERIA_TREE_CHILDREN[context.criteriaTreeID];
+	local eligibleChildren, completedChildren = 0, 0;
+	if childIDs then
+		for index = 1, #childIDs do
+			local childResult = ResolveChildCriteriaTree(context, childIDs[index]);
+			if childResult and childResult.eligible ~= false then
+				eligibleChildren = eligibleChildren + 1;
+				if childResult.completed then
+					completedChildren = completedChildren + 1;
+				end
+			end
+		end
+	end
+	if eligibleChildren == 0 then
 		return ResolveCriteriaLeaf(context);
 	end
 
-	local completedChildren = 0;
-	for _, child in ipairs(childResults) do
-		if child.result.completed then
-			completedChildren = completedChildren + 1;
-		end
-	end
-
-	local requiredQuantity = requireAllChildren and #childResults or GetRequiredChildCount(context, #childResults, false);
+	local requiredQuantity = requireAllChildren and eligibleChildren or GetRequiredChildCount(context, eligibleChildren, false);
 	return BuildResult(completedChildren >= requiredQuantity, completedChildren, requiredQuantity, nil, source or "criteria-children");
 end
 
@@ -8853,35 +9171,46 @@ local function ResolveSingleNotCompleted(context)
 end
 
 local function ResolveAnyChild(context)
-	local childResults = ResolveEligibleChildren(context);
-	if #childResults == 0 then
+	local childIDs = CRITERIA_TREE_CHILDREN[context.criteriaTreeID];
+	local eligibleChildren, completedChildren = 0, 0;
+	local characterName;
+	if childIDs then
+		for index = 1, #childIDs do
+			local childResult = ResolveChildCriteriaTree(context, childIDs[index]);
+			if childResult and childResult.eligible ~= false then
+				eligibleChildren = eligibleChildren + 1;
+				if childResult.completed then
+					completedChildren = completedChildren + 1;
+					characterName = childResult.characterName or characterName;
+				end
+			end
+		end
+	end
+	if eligibleChildren == 0 then
 		return ResolveCriteriaLeaf(context);
 	end
 
-	local completedChildren = 0;
-	local characterName;
-	for _, child in ipairs(childResults) do
-		if child.result.completed then
-			completedChildren = completedChildren + 1;
-			characterName = child.result.characterName or characterName;
-		end
-	end
-
-	local requiredQuantity = GetRequiredChildCount(context, #childResults, false);
+	local requiredQuantity = GetRequiredChildCount(context, eligibleChildren, false);
 	return BuildResult(completedChildren >= requiredQuantity, completedChildren, requiredQuantity, characterName, "any-child");
 end
 
 local function ResolveSumChildren(context)
-	local childResults = ResolveEligibleChildren(context);
-	if #childResults == 0 then
-		return ResolveCriteriaLeaf(context);
-	end
-
+	local childIDs = CRITERIA_TREE_CHILDREN[context.criteriaTreeID];
+	local eligibleChildren = 0;
 	local quantity = 0;
 	local summedRequiredQuantity = 0;
-	for _, child in ipairs(childResults) do
-		quantity = quantity + (child.result.rawQuantity or child.result.quantity or 0);
-		summedRequiredQuantity = summedRequiredQuantity + (child.result.requiredQuantity or 0);
+	if childIDs then
+		for index = 1, #childIDs do
+			local childResult = ResolveChildCriteriaTree(context, childIDs[index]);
+			if childResult and childResult.eligible ~= false then
+				eligibleChildren = eligibleChildren + 1;
+				quantity = quantity + (childResult.rawQuantity or childResult.quantity or 0);
+				summedRequiredQuantity = summedRequiredQuantity + (childResult.requiredQuantity or 0);
+			end
+		end
+	end
+	if eligibleChildren == 0 then
+		return ResolveCriteriaLeaf(context);
 	end
 
 	local requiredQuantity = context.criteriaTree and context.criteriaTree.amount or 0;
@@ -8889,31 +9218,39 @@ local function ResolveSumChildren(context)
 		requiredQuantity = summedRequiredQuantity;
 	end
 	if requiredQuantity <= 0 then
-		requiredQuantity = #childResults;
+		requiredQuantity = eligibleChildren;
 	end
 
 	return BuildResult(quantity >= requiredQuantity, quantity, requiredQuantity, nil, "sum-children");
 end
 
 local function ResolveMaxChild(context)
-	local childResults = ResolveEligibleChildren(context);
-	if #childResults == 0 then
-		return ResolveCriteriaLeaf(context);
-	end
-
+	local childIDs = CRITERIA_TREE_CHILDREN[context.criteriaTreeID];
+	local eligibleChildren = 0;
 	local quantity = 0;
 	local largestRequiredQuantity = 0;
 	local statLabel;
-	for _, child in ipairs(childResults) do
-		local childQuantity = child.result.rawQuantity or child.result.quantity or 0;
-		if childQuantity > quantity then
-			quantity = childQuantity;
-			statLabel = child.result.statLabel or (child.criteriaTree and child.criteriaTree.description);
-			if statLabel == "" then
-				statLabel = nil;
+	if childIDs then
+		for index = 1, #childIDs do
+			local childID = childIDs[index];
+			local childResult = ResolveChildCriteriaTree(context, childID);
+			if childResult and childResult.eligible ~= false then
+				eligibleChildren = eligibleChildren + 1;
+				local childQuantity = childResult.rawQuantity or childResult.quantity or 0;
+				if childQuantity > quantity then
+					quantity = childQuantity;
+					local childTree = CRITERIA_TREE_DATA[childID];
+					statLabel = childResult.statLabel or (childTree and childTree.description);
+					if statLabel == "" then
+						statLabel = nil;
+					end
+				end
+				largestRequiredQuantity = math.max(largestRequiredQuantity, childResult.requiredQuantity or 0);
 			end
 		end
-		largestRequiredQuantity = math.max(largestRequiredQuantity, child.result.requiredQuantity or 0);
+	end
+	if eligibleChildren == 0 then
+		return ResolveCriteriaLeaf(context);
 	end
 
 	local requiredQuantity = context.criteriaTree and context.criteriaTree.amount or 0;
@@ -8928,22 +9265,30 @@ local function ResolveMaxChild(context)
 end
 
 local function ResolveSumChildrenWeight(context)
-	local childResults = ResolveEligibleChildren(context);
-	if #childResults == 0 then
-		return ResolveCriteriaLeaf(context);
-	end
-
+	local childIDs = CRITERIA_TREE_CHILDREN[context.criteriaTreeID];
+	local eligibleChildren = 0;
 	local quantity = 0;
 	local totalWeight = 0;
-	for _, child in ipairs(childResults) do
-		local weight = child.criteriaTree and child.criteriaTree.amount or 0;
-		if weight <= 0 then
-			weight = 1;
+	if childIDs then
+		for index = 1, #childIDs do
+			local childID = childIDs[index];
+			local childResult = ResolveChildCriteriaTree(context, childID);
+			if childResult and childResult.eligible ~= false then
+				eligibleChildren = eligibleChildren + 1;
+				local childTree = CRITERIA_TREE_DATA[childID];
+				local weight = childTree and childTree.amount or 0;
+				if weight <= 0 then
+					weight = 1;
+				end
+				totalWeight = totalWeight + weight;
+				if childResult.completed then
+					quantity = quantity + weight;
+				end
+			end
 		end
-		totalWeight = totalWeight + weight;
-		if child.result.completed then
-			quantity = quantity + weight;
-		end
+	end
+	if eligibleChildren == 0 then
+		return ResolveCriteriaLeaf(context);
 	end
 
 	local requiredQuantity = context.criteriaTree and context.criteriaTree.amount or 0;
@@ -9006,6 +9351,7 @@ function Resolvers.RegisterQuestAreaQuests(areaID, questIDs)
 		end
 	end
 	questAreaQuests[areaID] = storedQuestIDs;
+	Private.MarkCriteriaSourceChanged("quests");
 	return true;
 end
 
@@ -9024,6 +9370,7 @@ function Resolvers.RegisterQuestSortQuests(questSortID, questIDs)
 	end
 
 	questSortQuests[questSortID] = storedQuestIDs;
+	Private.MarkCriteriaSourceChanged("quests");
 	return true;
 end
 
@@ -9223,6 +9570,66 @@ criteriaTypeHandlers[CRITERIA_TYPE.TOTAL_FACTIONS_ENCOUNTERED] = ResolveTotalFac
 criteriaTypeHandlers[CRITERIA_TYPE.EARN_LICENSE] = Resolvers.ResolveSimpleSavedProgress;
 criteriaTypeHandlers[CRITERIA_TYPE.TRACKING_QUEST_COMPLETED] = ResolveCompletedQuest;
 
+-- The cross-pass cache trusts a type only while its handler is still the snapshot taken here.
+function Resolvers.SnapshotSavedOnlyCriteriaTypeHandlers()
+	local savedOnlyFunctions = {
+		[ResolveSavedProgress] = true,
+		[Resolvers.ResolveSimpleSavedProgress] = true,
+		[ResolveUseItem] = true,
+		[ResolveEmote] = true,
+		[ResolveDeathsInArea] = true,
+		[ResolveDieAnywhere] = true,
+		[ResolveDieInInstanceWithMaxPlayers] = true,
+		[ResolveParticipateInBattleground] = true,
+	};
+	local handlers = {};
+	for criteriaType, handler in pairs(criteriaTypeHandlers) do
+		if savedOnlyFunctions[handler] then
+			handlers[criteriaType] = handler;
+		end
+	end
+	for _, name in ipairs({ "DAMAGE_DEALT", "RUN_INSTANCE_WITH_MAX_PLAYERS", "DIE_TO_PLAYER", "WIN_ARENA", "PARTICIPATE_IN_ARENA", "WIN_BATTLEGROUND", "DIE_TO_ENVIRONMENTAL_DAMAGE", "WIN_DUEL", "LOSE_DUEL", "GOT_HAIRCUT", "HEALING_DONE", "SELL_ITEMS_TO_VENDORS", "MONEY_SPENT_ON_RESPECS", "TOTAL_RESPECS", "MONEY_EARNED_FROM_QUESTING", "MONEY_SPENT_ON_TAXIS", "MONEY_SPENT_AT_BARBER", "MONEY_SPENT_ON_POSTAGE", "MONEY_LOOTED_FROM_CREATURES", "MONEY_EARNED_FROM_AUCTIONS", "AUCTION_ITEMS_POSTED", "HIGHEST_AUCTION_BID", "AUCTIONS_WON", "HIGHEST_ITEM_SOLD_VALUE", "ROLL_ANY_NEED", "ROLL_ANY_GREED", "HIGHEST_DAMAGE_IN_SINGLE_ABILITY", "MOST_DAMAGE_TAKEN_IN_SINGLE_HIT", "TOTAL_DAMAGE_TAKEN", "LARGEST_HEAL_CAST", "TOTAL_HEALING_RECEIVED", "LARGEST_HEAL_RECEIVED", "ABANDON_ANY_QUEST", "BUY_TAXI", "ACCEPT_SUMMON", "ROLL_ANY_DISENCHANT" }) do
+		local criteriaType = CRITERIA_TYPE[name];
+		if criteriaType and criteriaTypeHandlers[criteriaType] then
+			handlers[criteriaType] = criteriaTypeHandlers[criteriaType];
+		end
+	end
+	Resolvers.savedOnlyCriteriaTypeHandlers = handlers;
+end
+Resolvers.SnapshotSavedOnlyCriteriaTypeHandlers();
+
+-- These read client state only through the scan caches; a read past a cache sets evaluationVolatile.
+function Resolvers.SnapshotCacheBackedCriteriaTypeHandlers()
+	local sources = {
+		ACQUIRE_ITEM = { "items" },
+		EQUIP_ITEM = { "items" },
+		LEARN_OR_KNOW_SPELL = { "spells" },
+		LEARN_SPELL_FROM_SKILL_LINE = { "spells", "items" },
+		LEARN_TRADESKILL_SKILL_LINE = { "spells", "items" },
+		SKILL_RAISED = { "skills" },
+		SKILL_STEP = { "skills", "spells" },
+		TOTAL_EXALTED_FACTIONS = { "factions" },
+		TOTAL_REVERED_FACTIONS = { "factions" },
+		TOTAL_HONORED_FACTIONS = { "factions" },
+		TOTAL_FACTIONS_ENCOUNTERED = { "factions" },
+		REVEAL_WORLD_MAP_OVERLAY = { "exploration" },
+		COMPLETE_QUEST = { "quests" },
+		TRACKING_QUEST_COMPLETED = { "quests" },
+		QUESTS_COMPLETED = { "quests" },
+		QUESTS_COMPLETED_IN_AREA = { "quests" },
+		QUESTS_COMPLETED_IN_SORT = { "quests" },
+	};
+	local handlers = {};
+	for name, list in pairs(sources) do
+		local criteriaType = CRITERIA_TYPE[name];
+		if criteriaType and criteriaTypeHandlers[criteriaType] then
+			handlers[criteriaType] = { handler = criteriaTypeHandlers[criteriaType], sources = list };
+		end
+	end
+	Resolvers.cacheBackedCriteriaTypeHandlers = handlers;
+end
+Resolvers.SnapshotCacheBackedCriteriaTypeHandlers();
+
 criteriaTreeOperatorHandlers[CRITERIA_TREE_OPERATOR.SINGLE] = ResolveSingle;
 criteriaTreeOperatorHandlers[CRITERIA_TREE_OPERATOR.SINGLE_NOT_COMPLETED] = ResolveSingleNotCompleted;
 criteriaTreeOperatorHandlers[CRITERIA_TREE_OPERATOR.ALL] = function(context)
@@ -9235,6 +9642,16 @@ criteriaTreeOperatorHandlers[CRITERIA_TREE_OPERATOR.COUNT_DIRECT_CHILDREN] = fun
 end;
 criteriaTreeOperatorHandlers[CRITERIA_TREE_OPERATOR.ANY] = ResolveAnyChild;
 criteriaTreeOperatorHandlers[CRITERIA_TREE_OPERATOR.SUM_CHILDREN_WEIGHT] = ResolveSumChildrenWeight;
+function Resolvers.SnapshotCriteriaTreeOperatorHandlers()
+	local operators = {};
+	for operator, handler in pairs(criteriaTreeOperatorHandlers) do
+		operators[operator] = handler;
+	end
+	Resolvers.originalCriteriaTreeOperatorHandlers = operators;
+	Resolvers.originalResolveCriteriaTree = Resolvers.ResolveCriteriaTree;
+	Resolvers.originalResolveSpecialAchievementState = Resolvers.ResolveSpecialAchievementState;
+end
+Resolvers.SnapshotCriteriaTreeOperatorHandlers();
 
 Achievements.ResolveCriteriaTree = Resolvers.ResolveCriteriaTree;
 Achievements.RegisterQuestAreaQuests = Resolvers.RegisterQuestAreaQuests;

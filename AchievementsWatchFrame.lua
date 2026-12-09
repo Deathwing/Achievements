@@ -344,10 +344,14 @@ local function UpdateModuleFrame(trackedIDs)
 	AnchorModuleFrame(frame);
 end
 
+local function IsSavedComplete(achievementID)
+	return Private.IsSavedCompletionComplete(Private.GetSavedCompletions(achievementID)[achievementID]) == true;
+end
+
 local function CollectTrackedIDs()
 	local trackedIDs = {};
 	for achievementID in pairs(trackedAchievements) do
-		if not ACHIEVEMENT_DATA[achievementID] or not Private.ShouldShowAchievementInUI(achievementID) or Private.IsAchievementCompleted(achievementID) then
+		if not ACHIEVEMENT_DATA[achievementID] or not Private.ShouldShowAchievementInUI(achievementID) or IsSavedComplete(achievementID) then
 			trackedAchievements[achievementID] = nil;
 		else
 			tinsert(trackedIDs, achievementID);
@@ -358,6 +362,9 @@ local function CollectTrackedIDs()
 end
 
 function Achievements.WatchFrame_Update()
+	if next(trackedAchievements) == nil and not (moduleFrame and (moduleFrame.hasContents or moduleFrame:IsShown())) and not (achievementWatchFrame and achievementWatchFrame:IsShown()) then
+		return;
+	end
 	local trackedIDs = CollectTrackedIDs();
 	if IsModernTracker() then
 		UpdateModuleFrame(trackedIDs);
@@ -433,5 +440,18 @@ function Achievements.WatchFrame_Update()
 	frame:Show();
 	if frame.Raise then
 		frame:Raise();
+	end
+end
+
+-- Blizzard's tracker updates only move our frame; its lines are rebuilt after a criteria refresh or a tracking change.
+function Achievements.WatchFrame_Reanchor()
+	if IsModernTracker() then
+		if moduleFrame then
+			AnchorModuleFrame(moduleFrame);
+		end
+		return;
+	end
+	if achievementWatchFrame and achievementWatchFrame:IsShown() then
+		AnchorAchievementWatchFrame(achievementWatchFrame);
 	end
 end

@@ -3,20 +3,23 @@ if not Achievements then
 	error("Achievements: Achievements.lua must load before AchievementsBootstrap.lua");
 end
 
-Achievements.ensureAchievementMicroButton();
-Achievements.hookUpdateMicroButtons();
-Achievements.hookAchievementChatLinks();
-if Achievements.hookAchievementGuildBroadcast then
-	Achievements.hookAchievementGuildBroadcast();
+local function InstallHooks()
+	Achievements.ensureAchievementMicroButton();
+	Achievements.hookUpdateMicroButtons();
+	Achievements.hookAchievementChatLinks();
+	if Achievements.hookAchievementGuildBroadcast then
+		Achievements.hookAchievementGuildBroadcast();
+	end
+	if Achievements.hookAddonTitles then
+		Achievements.hookAddonTitles();
+	end
+	Achievements.hookItemUseCriteria();
+	Achievements.hookEmoteCriteria();
+	if Achievements.hookSimpleActionCriteria then
+		Achievements.hookSimpleActionCriteria();
+	end
 end
-if Achievements.hookAddonTitles then
-	Achievements.hookAddonTitles();
-end
-Achievements.hookItemUseCriteria();
-Achievements.hookEmoteCriteria();
-if Achievements.hookSimpleActionCriteria then
-	Achievements.hookSimpleActionCriteria();
-end
+InstallHooks();
 
 local eventFrame = CreateFrame("Frame");
 
@@ -34,6 +37,7 @@ RegisterEventSafe("QUEST_LOG_UPDATE");
 RegisterEventSafe("MAP_EXPLORATION_UPDATED");
 RegisterEventSafe("SPELLS_CHANGED");
 RegisterEventSafe("LEARNED_SPELL_IN_TAB");
+RegisterEventSafe("NEW_RECIPE_LEARNED");
 RegisterEventSafe("PLAYER_TALENT_UPDATE");
 RegisterEventSafe("ACTIVE_TALENT_GROUP_CHANGED");
 -- UNIT_AURA / UNIT_SPELLCAST_SUCCEEDED fire for every visible unit (target,
@@ -126,6 +130,13 @@ local function ScheduleCriteriaRefresh(showAlerts, delay, reason)
 end
 
 local CRITERIA_TYPES = Achievements.criteriaResolvers and Achievements.criteriaResolvers.criteriaTypes or {};
+-- World state is read at refresh time only by these modifier trees; recorders read it at event time.
+local WORLD_STATE_REFRESH_TYPES = { CRITERIA_TYPES.GAIN_AURA, CRITERIA_TYPES.EQUIP_ITEM_IN_SLOT };
+-- Types whose resolvers read bags, bank or equipment live (75 counts companion pet items for skill line 778).
+local ITEM_REFRESH_TYPES = { CRITERIA_TYPES.ACQUIRE_ITEM, CRITERIA_TYPES.BANK_SLOTS_PURCHASED, CRITERIA_TYPES.EQUIP_ITEM_IN_SLOT, CRITERIA_TYPES.EQUIP_ITEM, CRITERIA_TYPES.LEARN_SPELL_FROM_SKILL_LINE, CRITERIA_TYPES.ACCOUNT_KNOWS_PET };
+local EQUIPMENT_REFRESH_TYPES = { CRITERIA_TYPES.ACQUIRE_ITEM, CRITERIA_TYPES.EQUIP_ITEM_IN_SLOT, CRITERIA_TYPES.EQUIP_ITEM };
+-- Types whose resolvers read quest-log state late: the completed-quest list and the daily count.
+local QUEST_LIST_REFRESH_TYPES = { CRITERIA_TYPES.DAILY_QUESTS_COMPLETED, CRITERIA_TYPES.QUESTS_COMPLETED, CRITERIA_TYPES.QUESTS_COMPLETED_IN_AREA, CRITERIA_TYPES.COMPLETE_QUEST, CRITERIA_TYPES.QUESTS_COMPLETED_IN_SORT, CRITERIA_TYPES.TRACKING_QUEST_COMPLETED };
 
 local function ScheduleCriteriaTypeRefresh(criteriaTypes, showAlerts, delay, reason)
 	if Achievements.ScheduleCriteriaTypeRefresh then
@@ -135,8 +146,59 @@ local function ScheduleCriteriaTypeRefresh(criteriaTypes, showAlerts, delay, rea
 	end
 end
 
+local function ClearCharacterScanCache(part)
+	if Achievements.ClearCharacterScanCache then
+		Achievements.ClearCharacterScanCache(part);
+	end
+end
+
+local MAIL_SCAN_MIN_INTERVAL = 0.5;
+local mailScanPending;
+local lastMailScanAt;
+local lastMailScanCount = 0;
+local lastQuestTurnInAt;
+
+local function GetInboxCount()
+	return GetInboxNumItems and tonumber((GetInboxNumItems())) or 0;
+end
+
+local function RunMailboxScan()
+	mailScanPending = nil;
+	lastMailScanAt = GetTime();
+	lastMailScanCount = GetInboxCount();
+	if Achievements.RecordMailboxAuctionCriteria and Achievements.RecordMailboxAuctionCriteria() then
+		Achievements.RefreshCriteriaAchievements(false);
+	end
+end
+
+-- MAIL_INBOX_UPDATE fires on every inbox change; scan at most twice a second, always once after the last change.
+local function ScheduleMailboxScan()
+	-- New mail is scanned at once: an invoice taken before a delayed scan would never be seen.
+	if GetInboxCount() > lastMailScanCount then
+		RunMailboxScan();
+		return;
+	end
+	if mailScanPending then
+		return;
+	end
+	local wait = lastMailScanAt and (lastMailScanAt + MAIL_SCAN_MIN_INTERVAL - GetTime()) or 0;
+	if wait > 0 then
+		mailScanPending = true;
+		C_Timer.After(wait, RunMailboxScan);
+	else
+		RunMailboxScan();
+	end
+end
+
+local function ClearQuestCompletionCache()
+	if Achievements.ClearQuestCompletionCache then
+		Achievements.ClearQuestCompletionCache();
+	end
+end
+
 eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	if event == "ADDON_LOADED" then
+		InstallHooks();
 		if arg1 == "Achievements" then
 			Achievements.applyAchievementShieldTexturePatch();
 			Achievements.applyAchievementPlusMinusTexturePatch();
@@ -210,10 +272,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	end
 
 	if event == "MAIL_SHOW" or event == "MAIL_INBOX_UPDATE" then
-		if Achievements.RecordMailboxAuctionCriteria then
-			Achievements.RecordMailboxAuctionCriteria();
-		end
-		Achievements.RefreshCriteriaAchievements(false);
+		ScheduleMailboxScan();
 		return;
 	end
 
@@ -239,20 +298,16 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	end
 
 	if event == "PLAYER_EQUIPMENT_CHANGED" then
-		if Achievements.ClearCharacterScanCache then
-			Achievements.ClearCharacterScanCache();
-		end
+		ClearCharacterScanCache("items");
 		if Achievements.RecordEquippedItemSlot then
 			Achievements.RecordEquippedItemSlot(arg1);
 		end
-		Achievements.RefreshCriteriaAchievements(true);
+		ScheduleCriteriaTypeRefresh(EQUIPMENT_REFRESH_TYPES, true, 0.15, event);
 		return;
 	end
 
 	if event == "PLAYER_TALENT_UPDATE" or event == "ACTIVE_TALENT_GROUP_CHANGED" then
-		if Achievements.ClearCharacterScanCache then
-			Achievements.ClearCharacterScanCache();
-		end
+		ClearCharacterScanCache("spells");
 		if Achievements.RecordDualTalentSpecializationCriteria then
 			Achievements.RecordDualTalentSpecializationCriteria();
 		end
@@ -261,6 +316,9 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	end
 
 	if event == "UNIT_AURA" then
+		if arg1 == "player" and Achievements.criteriaResolvers then
+			Achievements.criteriaResolvers.playerAuraSnapshot = nil;
+		end
 		if Achievements.RecordPlayerAuraCriteria then
 			Achievements.RecordPlayerAuraCriteria(arg1);
 		end
@@ -307,7 +365,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 			if Achievements.RequestBattlefieldObjectiveScore then
 				Achievements.RequestBattlefieldObjectiveScore();
 			end
-			Achievements.RefreshCriteriaAchievements(false);
+			ScheduleCriteriaTypeRefresh(WORLD_STATE_REFRESH_TYPES, false, 1, event);
 		end
 		return;
 	end
@@ -317,7 +375,11 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 			Achievements.RecordWorldStateScan();
 		end
 		local recorded = event == "UPDATE_BATTLEFIELD_SCORE" and Achievements.RecordBattlefieldObjectives and Achievements.RecordBattlefieldObjectives();
-		Achievements.RefreshCriteriaAchievements(recorded == true);
+		if recorded == true then
+			Achievements.RefreshCriteriaAchievements(true);
+		else
+			ScheduleCriteriaTypeRefresh(WORLD_STATE_REFRESH_TYPES, false, 1, event);
+		end
 		return;
 	end
 
@@ -331,7 +393,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		if Achievements.RequestBattlefieldObjectiveScore then
 			Achievements.RequestBattlefieldObjectiveScore();
 		end
-		Achievements.RefreshCriteriaAchievements(false);
+		ScheduleCriteriaTypeRefresh(WORLD_STATE_REFRESH_TYPES, false, 1, event);
 		return;
 	end
 
@@ -356,10 +418,10 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	end
 
 	if event == "GROUP_ROSTER_UPDATE" then
-		if Achievements.RecordCriteriaFail and Achievements.criteriaResolvers and Achievements.criteriaResolvers.criteriaFailEvents then
-			Achievements.RecordCriteriaFail(Achievements.criteriaResolvers.criteriaFailEvents.MODIFY_PARTY_STATUS, 0);
+		if Achievements.RecordCriteriaFail and Achievements.criteriaResolvers and Achievements.criteriaResolvers.criteriaFailEvents
+			and Achievements.RecordCriteriaFail(Achievements.criteriaResolvers.criteriaFailEvents.MODIFY_PARTY_STATUS, 0) then
+			Achievements.RefreshCriteriaAchievements(false);
 		end
-		Achievements.RefreshCriteriaAchievements(false);
 		return;
 	end
 
@@ -379,13 +441,11 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	end
 
 	if event == "BAG_UPDATE_DELAYED" or event == "ITEM_PUSH" or event == "PLAYERBANKSLOTS_CHANGED" then
-		if Achievements.ClearCharacterScanCache then
-			Achievements.ClearCharacterScanCache();
-		end
+		ClearCharacterScanCache("items");
 		if event == "BAG_UPDATE_DELAYED" and Achievements.ScheduleLootedItemBackfill then
 			Achievements.ScheduleLootedItemBackfill();
 		end
-		ScheduleCriteriaRefresh(true, 0.35, event);
+		ScheduleCriteriaTypeRefresh(ITEM_REFRESH_TYPES, true, 0.35, event);
 		return;
 	end
 
@@ -400,7 +460,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		if Achievements.RecordPlayerMoneySnapshot then
 			Achievements.RecordPlayerMoneySnapshot();
 		end
-		ScheduleCriteriaRefresh(false, 0.15, "player-money");
+		ScheduleCriteriaTypeRefresh(CRITERIA_TYPES.MOST_MONEY_OWNED, false, 0.15, "player-money");
 		return;
 	end
 
@@ -425,6 +485,11 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	end
 
 	if event == "ZONE_CHANGED_NEW_AREA" then
+		if Achievements.criteriaResolvers and Achievements.criteriaResolvers.UpdateCachedInstanceMap then
+			Achievements.criteriaResolvers.UpdateCachedInstanceMap();
+		end
+		-- Bounds a scan cache whose own event was missed.
+		ClearCharacterScanCache();
 		-- Explored overlays are permanent. Keeping the existing cache avoids a
 		-- full all-map overlay rebuild on every loading screen/zone transition;
 		-- MAP_EXPLORATION_UPDATED incrementally merges newly revealed overlays.
@@ -439,89 +504,22 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		return;
 	end
 
-	if Achievements.ClearQuestCompletionCache then
-		Achievements.ClearQuestCompletionCache();
-	end
-	-- The full exploration cache is expensive to build and explored overlays
-	-- never become unexplored. Only reset it for initial world-state backfill;
-	-- MAP_EXPLORATION_UPDATED maintains it incrementally after that.
-	if event == "PLAYER_ENTERING_WORLD" and Achievements.ClearExplorationCache then
-		Achievements.ClearExplorationCache();
-	end
-	if Achievements.ClearCharacterScanCache then
-		Achievements.ClearCharacterScanCache();
-	end
-
-	Achievements.ensureAchievementMicroButton();
-	Achievements.hookUpdateMicroButtons();
-	Achievements.hookAchievementChatLinks();
-	if Achievements.hookAchievementGuildBroadcast then
-		Achievements.hookAchievementGuildBroadcast();
-	end
-	if Achievements.hookAddonTitles then
-		Achievements.hookAddonTitles();
-	end
-	Achievements.hookItemUseCriteria();
-	Achievements.hookEmoteCriteria();
-	if Achievements.hookSimpleActionCriteria then
-		Achievements.hookSimpleActionCriteria();
-	end
-	Achievements.applyAchievementShieldTexturePatch();
-	Achievements.applyAchievementSummaryUIPatch();
-	Achievements.WatchFrame_Update();
-
-	if event == "PLAYER_LEVEL_UP" and arg1 then
-		if Achievements.RecordCriteriaStart and Achievements.criteriaResolvers and Achievements.criteriaResolvers.criteriaStartEvents then
-			Achievements.RecordCriteriaStart(Achievements.criteriaResolvers.criteriaStartEvents.REACH_LEVEL, arg1);
+	if event == "PLAYER_ENTERING_WORLD" then
+		if Achievements.criteriaResolvers and Achievements.criteriaResolvers.UpdateCachedInstanceMap then
+			Achievements.criteriaResolvers.UpdateCachedInstanceMap();
 		end
-		ScheduleCriteriaTypeRefresh({ CRITERIA_TYPES.REACH_LEVEL, CRITERIA_TYPES.GAIN_LEVELS }, true, 0.75, "level-up");
-	elseif event == "QUEST_ACCEPTED" then
-		if Achievements.RecordQuestAccepted then
-			Achievements.RecordQuestAccepted(arg1);
+		ClearQuestCompletionCache();
+		-- The full exploration cache is expensive to build and explored overlays
+		-- never become unexplored. Only reset it for initial world-state backfill;
+		-- MAP_EXPLORATION_UPDATED maintains it incrementally after that.
+		if Achievements.ClearExplorationCache then
+			Achievements.ClearExplorationCache();
 		end
-		Achievements.RefreshCriteriaAchievements(false);
-	elseif event == "QUEST_TURNED_IN" then
-		if Achievements.RecordQuestTurnedIn then
-			Achievements.RecordQuestTurnedIn(arg1, arg3);
-		end
-		if Achievements.RecordDailyQuestResetCheck then
-			Achievements.RecordDailyQuestResetCheck();
-		end
-		Achievements.RefreshCriteriaAchievements(true);
-	elseif event == "QUEST_LOG_UPDATE" then
-		if Achievements.RecordDailyQuestResetCheck then
-			Achievements.RecordDailyQuestResetCheck();
-		end
-		Achievements.RefreshCriteriaAchievements(false);
-	elseif event == "SPELLS_CHANGED" or event == "LEARNED_SPELL_IN_TAB" then
-		if Achievements.RecordDualTalentSpecializationCriteria then
-			Achievements.RecordDualTalentSpecializationCriteria();
-		end
-		ScheduleCriteriaTypeRefresh({ CRITERIA_TYPES.LEARN_OR_KNOW_SPELL, CRITERIA_TYPES.LEARN_SPELL_FROM_SKILL_LINE }, true, 0.35, event);
-	elseif event == "SKILL_LINES_CHANGED" then
-		ScheduleCriteriaTypeRefresh({ CRITERIA_TYPES.SKILL_RAISED, CRITERIA_TYPES.SKILL_STEP, CRITERIA_TYPES.LEARN_SPELL_FROM_SKILL_LINE, CRITERIA_TYPES.LEARN_TRADESKILL_SKILL_LINE }, true, 0.35, event);
-	elseif event == "UPDATE_FACTION" then
-		ScheduleCriteriaTypeRefresh({ CRITERIA_TYPES.REPUTATION_GAINED, CRITERIA_TYPES.TOTAL_EXALTED_FACTIONS, CRITERIA_TYPES.TOTAL_REVERED_FACTIONS, CRITERIA_TYPES.TOTAL_HONORED_FACTIONS, CRITERIA_TYPES.TOTAL_FACTIONS_ENCOUNTERED }, true, 0.35, event);
-	elseif event == "CURRENCY_DISPLAY_UPDATE" then
-		if Achievements.RecordCurrencyScan then
-			Achievements.RecordCurrencyScan();
-		end
-		ScheduleCriteriaTypeRefresh(CRITERIA_TYPES.CURRENCY_GAINED, true, 0.35, event);
-	elseif event == "PLAYER_MONEY" then
-		if Achievements.RecordPlayerMoneySnapshot then
-			Achievements.RecordPlayerMoneySnapshot();
-		end
-		Achievements.RefreshCriteriaAchievements(false);
-	elseif event == "BARBER_SHOP_SUCCESS" then
-		if Achievements.RecordBarberShopCriteria then
-			Achievements.RecordBarberShopCriteria();
-		end
-		Achievements.RefreshCriteriaAchievements(true);
-	elseif event == "BAG_UPDATE_DELAYED" or event == "ITEM_PUSH" or event == "PLAYERBANKSLOTS_CHANGED" then
-		Achievements.RefreshCriteriaAchievements(true);
-	elseif event == "PLAYER_PVP_RANK_CHANGED" then
-		Achievements.RefreshCriteriaAchievements(true);
-	elseif event == "PLAYER_ENTERING_WORLD" then
+		ClearCharacterScanCache();
+		InstallHooks();
+		Achievements.applyAchievementShieldTexturePatch();
+		Achievements.applyAchievementSummaryUIPatch();
+		Achievements.WatchFrame_Update();
 		if Achievements.RecordWorldStateScan then
 			Achievements.RecordWorldStateScan();
 		end
@@ -541,6 +539,67 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		if Achievements.MarkGuildAnnouncementsReady then
 			C_Timer.After(15, Achievements.MarkGuildAnnouncementsReady);
 		end
+		return;
+	end
+
+	-- A button that could not be created, or on Forever hooked, in combat is retried on later events.
+	local microButton = rawget(_G, "AchievementMicroButton");
+	if not microButton or (Achievements.IS_FOREVER and not microButton.achievementsAddonClickHooked) then
+		Achievements.ensureAchievementMicroButton();
+	end
+
+	if event == "QUEST_LOG_UPDATE" then
+		-- Completed quests change on turn-in; drop the list in case the server flagged it after QUEST_TURNED_IN.
+		ClearQuestCompletionCache();
+		local recorded = Achievements.RecordDailyQuestResetCheck and Achievements.RecordDailyQuestResetCheck();
+		-- The quest flag can arrive after QUEST_TURNED_IN, and quest data after the first pass of the first-login grant.
+		if recorded or (Achievements.private and Achievements.private.suppressFirstLoginAchievementNotifications == true) then
+			Achievements.RefreshCriteriaAchievements(false);
+		elseif lastQuestTurnInAt and GetTime() - lastQuestTurnInAt <= 3 then
+			ScheduleCriteriaTypeRefresh(QUEST_LIST_REFRESH_TYPES, false, 0.15, event);
+		end
+	elseif event == "QUEST_ACCEPTED" then
+		if Achievements.RecordQuestAccepted then
+			Achievements.RecordQuestAccepted(arg1);
+		end
+	elseif event == "QUEST_TURNED_IN" then
+		lastQuestTurnInAt = GetTime();
+		ClearQuestCompletionCache();
+		if Achievements.RecordQuestTurnedIn then
+			Achievements.RecordQuestTurnedIn(arg1, arg3);
+		end
+		if Achievements.RecordDailyQuestResetCheck then
+			Achievements.RecordDailyQuestResetCheck();
+		end
+		Achievements.RefreshCriteriaAchievements(true);
+	elseif event == "SPELLS_CHANGED" or event == "LEARNED_SPELL_IN_TAB" or event == "NEW_RECIPE_LEARNED" then
+		ClearCharacterScanCache("spells");
+		if Achievements.RecordDualTalentSpecializationCriteria then
+			Achievements.RecordDualTalentSpecializationCriteria();
+		end
+		ScheduleCriteriaTypeRefresh({ CRITERIA_TYPES.LEARN_OR_KNOW_SPELL, CRITERIA_TYPES.LEARN_SPELL_FROM_SKILL_LINE }, true, 0.35, event);
+	elseif event == "SKILL_LINES_CHANGED" then
+		ClearCharacterScanCache("skills");
+		ScheduleCriteriaTypeRefresh({ CRITERIA_TYPES.SKILL_RAISED, CRITERIA_TYPES.SKILL_STEP, CRITERIA_TYPES.LEARN_SPELL_FROM_SKILL_LINE, CRITERIA_TYPES.LEARN_TRADESKILL_SKILL_LINE }, true, 0.35, event);
+	elseif event == "UPDATE_FACTION" then
+		local resolvers = Achievements.criteriaResolvers;
+		if resolvers and resolvers.ConsumeFactionScanEvent and resolvers.ConsumeFactionScanEvent() then
+			return;
+		end
+		ClearCharacterScanCache("factions");
+		ScheduleCriteriaTypeRefresh({ CRITERIA_TYPES.REPUTATION_GAINED, CRITERIA_TYPES.TOTAL_EXALTED_FACTIONS, CRITERIA_TYPES.TOTAL_REVERED_FACTIONS, CRITERIA_TYPES.TOTAL_HONORED_FACTIONS, CRITERIA_TYPES.TOTAL_FACTIONS_ENCOUNTERED }, true, 0.35, event);
+	elseif event == "CURRENCY_DISPLAY_UPDATE" then
+		if Achievements.RecordCurrencyScan then
+			Achievements.RecordCurrencyScan();
+		end
+		ScheduleCriteriaTypeRefresh(CRITERIA_TYPES.CURRENCY_GAINED, true, 0.35, event);
+	elseif event == "BARBER_SHOP_SUCCESS" then
+		if Achievements.RecordBarberShopCriteria then
+			Achievements.RecordBarberShopCriteria();
+		end
+		Achievements.RefreshCriteriaAchievements(true);
+	elseif event == "PLAYER_PVP_RANK_CHANGED" then
+		Achievements.RefreshCriteriaAchievements(true);
 	elseif event == "UPDATE_BATTLEFIELD_STATUS" then
 		if Achievements.RecordWorldStateScan then
 			Achievements.RecordWorldStateScan();

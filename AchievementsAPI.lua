@@ -279,7 +279,7 @@ end
 local secureHook = rawget(_G, "hooksecurefunc");
 if type(_G.WatchFrame_Update) == "function" and secureHook then
 	secureHook("WatchFrame_Update", function()
-		Achievements.WatchFrame_Update();
+		Achievements.WatchFrame_Reanchor();
 	end);
 elseif not FOREVER then
 	local originalWatchFrame_Update = WatchFrame_Update;
@@ -294,6 +294,6 @@ end
 
 if type(_G.QuestWatch_Update) == "function" and secureHook then
 	secureHook("QuestWatch_Update", function()
-		Achievements.WatchFrame_Update();
+		Achievements.WatchFrame_Reanchor();
 	end);
 end

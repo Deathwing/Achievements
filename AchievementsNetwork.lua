@@ -305,7 +305,12 @@ local function HideChannelFromChatFrames(channelName)
 	for frameIndex = 1, 10 do
 		local chatFrame = _G["ChatFrame" .. frameIndex];
 		if chatFrame then
-			pcall(ChatFrame_RemoveChannel, chatFrame, channelName);
+			-- ChatFrame_RemoveChannel is only a deprecation fallback since 1.15.8 / 2.5.5.
+			if chatFrame.RemoveChannel then
+				chatFrame:RemoveChannel(channelName);
+			elseif ChatFrame_RemoveChannel then
+				ChatFrame_RemoveChannel(chatFrame, channelName);
+			end
 		end
 	end
 end
@@ -629,18 +634,42 @@ local function BuildLocalStatisticList()
 	return entries;
 end
 
-local function SendArmorySnapshot(target, preserveTargetRealm)
+-- Built once per 30 s (or per completion) and resent to every requester, so request bursts cost only the sends.
+local ARMORY_SNAPSHOT_CACHE_SECONDS = 30;
+local armorySnapshotCache;
+
+local function GetArmorySnapshot()
+	local now = GetTime();
+	local cache = armorySnapshotCache;
+	if cache and cache.completionGeneration == Private.completionGeneration and now - cache.builtAt < ARMORY_SNAPSHOT_CACHE_SECONDS then
+		return cache;
+	end
 	local entries, count, points = BuildLocalCompletionList();
 	local statistics = BuildLocalStatisticList();
+	cache = {
+		builtAt = now,
+		completionGeneration = Private.completionGeneration,
+		count = count,
+		points = points,
+		statisticCount = #statistics,
+		achievementChunks = PackAchievementEntries(entries),
+		statisticChunks = PackStatisticEntries(statistics),
+	};
+	armorySnapshotCache = cache;
+	return cache;
+end
+
+local function SendArmorySnapshot(target, preserveTargetRealm)
+	local snapshot = GetArmorySnapshot();
 	local titleID, titleAchievementID = 0, 0;
 	if Achievements.GetAddonTitleSnapshot then
 		titleID, titleAchievementID = Achievements.GetAddonTitleSnapshot();
 	end
-	SendAddonMessageSafe(string.format("ARM_BEG\t%s\t%s\t%d\t%d\t%d\t%s\t%s\t%d\t%d", PROTOCOL_VERSION, GetAddonVersion(), count, points, #statistics, GetClientLabel(), GetDataVersion(), titleID or 0, titleAchievementID or 0), "WHISPER", target, preserveTargetRealm == true);
-	for _, chunk in ipairs(PackAchievementEntries(entries)) do
+	SendAddonMessageSafe(string.format("ARM_BEG\t%s\t%s\t%d\t%d\t%d\t%s\t%s\t%d\t%d", PROTOCOL_VERSION, GetAddonVersion(), snapshot.count, snapshot.points, snapshot.statisticCount, GetClientLabel(), GetDataVersion(), titleID or 0, titleAchievementID or 0), "WHISPER", target, preserveTargetRealm == true);
+	for _, chunk in ipairs(snapshot.achievementChunks) do
 		SendAddonMessageSafe("ARM_ACH\t" .. chunk, "WHISPER", target, preserveTargetRealm == true);
 	end
-	for _, chunk in ipairs(PackStatisticEntries(statistics)) do
+	for _, chunk in ipairs(snapshot.statisticChunks) do
 		SendAddonMessageSafe("ARM_STS\t" .. chunk, "WHISPER", target, preserveTargetRealm == true);
 	end
 	SendAddonMessageSafe("ARM_END", "WHISPER", target, preserveTargetRealm == true);

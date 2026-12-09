@@ -668,7 +668,7 @@ Achievements.RecordPlayerAuraCriteria = function(unit)
 	if next(assets) == nil then
 		return handled;
 	end
-	local auraSpellIDs = Resolvers.BuildPlayerAuraSnapshot("player").spellIDs or {};
+	local auraSpellIDs = Resolvers.GetPlayerAuraSnapshot().spellIDs or {};
 	local refreshTypes;
 	for spellID in pairs(assets) do
 		local hasAura = auraSpellIDs[spellID] == true;

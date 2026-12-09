@@ -37,7 +37,17 @@ local ACHIEVEMENT_FLAGS = Private.ACHIEVEMENT_FLAGS or {
 };
 
 local evaluatingAchievements = {};
-local pendingCriteriaRefresh;
+local evaluationGuardHits = 0;
+local refreshEvaluationMemo;
+local MEMO_NIL = {};
+local FULL_REFRESH_MIN_INTERVAL = 2;
+local FULL_REFRESH_COMBAT_INTERVAL = 4;
+local FULL_REFRESH_SAFETY_INTERVAL = 60;
+local TYPED_REFRESH_MERGE_WINDOW = 0.5;
+local fullRefreshTimerPending;
+local fullRefreshDueAt;
+local typedRefreshTimerPending;
+local lastFullRefreshAt;
 local pendingCriteriaRefreshFull;
 local pendingCriteriaRefreshShowAlerts;
 local pendingCriteriaRefreshReasons = {};
@@ -47,6 +57,11 @@ local allAchievementIDs;
 local achievementCriteriaTypeCache;
 local displayableCriteriaIndicesCache = {};
 local criteriaTreeFlagCache = {};
+local crossPassCache;
+local crossPassInfo = {};
+local refreshCandidateOwner = {};
+local knownCompleteRecords = {};
+local knownCompleteStamps = {};
 
 local function GetDebugMilliseconds()
 	return debugprofilestop();
@@ -58,10 +73,20 @@ local function DebugCriteria(message)
 	end
 end
 
+local function IsCriteriaDebugEnabled()
+	return Private.IsDebugEnabled ~= nil and Private.IsDebugEnabled() == true;
+end
+
 local function AddCriteriaRefreshReason(reason)
-	if type(reason) == "string" and reason ~= "" then
+	if type(reason) == "string" and reason ~= "" and IsCriteriaDebugEnabled() then
 		pendingCriteriaRefreshReasons[#pendingCriteriaRefreshReasons + 1] = reason;
 	end
+end
+
+local function TakeCriteriaRefreshReasons()
+	local reasons = table.concat(pendingCriteriaRefreshReasons, ",");
+	pendingCriteriaRefreshReasons = {};
+	return reasons;
 end
 
 local function HasCriteriaTreeFlag(criteriaTree, flag)
@@ -351,6 +376,129 @@ local function GetAchievementCriteriaTypeCache()
 	return achievementCriteriaTypeCache;
 end
 
+-- false for timed or special achievements, which are never reused across passes.
+local function GetCrossPassInfo(achievementID)
+	local info = crossPassInfo[achievementID];
+	if info ~= nil then
+		return info;
+	end
+	info = false;
+	local resolvers = Achievements.criteriaResolvers;
+	if resolvers.IsSpecialAchievementID and not resolvers.IsSpecialAchievementID(achievementID) then
+		local typeSet, seenTrees, timed = {}, {}, false;
+		local function walk(criteriaTreeID)
+			if not criteriaTreeID or seenTrees[criteriaTreeID] then
+				return;
+			end
+			seenTrees[criteriaTreeID] = true;
+			local criteriaTree = CRITERIA_TREE_DATA[criteriaTreeID];
+			local criteria = criteriaTree and CRITERIA_DATA[criteriaTree.criteriaID];
+			if criteria then
+				if criteria.type then
+					typeSet[criteria.type] = true;
+				end
+				if criteria.startEvent and criteria.startEvent ~= 0 then
+					timed = true;
+				end
+			end
+			for _, childID in ipairs(CRITERIA_TREE_CHILDREN[criteriaTreeID] or {}) do
+				walk(childID);
+			end
+		end
+		walk(GetAchievementCriteriaRootID(ACHIEVEMENT_DATA[achievementID]));
+		for _, criteriaTreeID in ipairs(CRITERIA_BY_ACHIEVEMENT[achievementID] or {}) do
+			walk(criteriaTreeID);
+		end
+		if not timed then
+			info = {};
+			local sourceSet = {};
+			local cacheBacked = resolvers.cacheBackedCriteriaTypeHandlers or {};
+			for criteriaType in pairs(typeSet) do
+				info[#info + 1] = criteriaType;
+				for _, source in ipairs(cacheBacked[criteriaType] and cacheBacked[criteriaType].sources or {}) do
+					sourceSet[source] = true;
+				end
+			end
+			for source in pairs(sourceSet) do
+				info[#info + 1] = source;
+			end
+		end
+	end
+	crossPassInfo[achievementID] = info;
+	return info;
+end
+
+-- Non-completed results, kept across passes until one of their types or sources is stamped.
+local function PrepareCrossPassCache()
+	local resolvers = Achievements.criteriaResolvers;
+	local operators = resolvers.originalCriteriaTreeOperatorHandlers;
+	if not resolvers.savedOnlyCriteriaTypeHandlers or not operators or not Private.criteriaTypeStamps
+		or Achievements.ResolveCriteriaTree ~= resolvers.originalResolveCriteriaTree
+		or Achievements.ResolveSpecialAchievementState ~= resolvers.originalResolveSpecialAchievementState
+		or resolvers.ResolveSpecialAchievementState ~= resolvers.originalResolveSpecialAchievementState then
+		crossPassCache = nil;
+		return nil;
+	end
+	local currentOperators = resolvers.criteriaTreeOperatorHandlers;
+	for operator, handler in pairs(currentOperators) do
+		if operators[operator] ~= handler then
+			crossPassCache = nil;
+			return nil;
+		end
+	end
+	for operator, handler in pairs(operators) do
+		if currentOperators[operator] ~= handler then
+			crossPassCache = nil;
+			return nil;
+		end
+	end
+	local charDB, accountDB = rawget(_G, "AchievementsCharacterDB"), rawget(_G, "AchievementsDB");
+	local faction = UnitFactionGroup("player");
+	local cache = crossPassCache;
+	if not cache or cache.charDB ~= charDB or cache.accountDB ~= accountDB or cache.faction ~= faction or cache.factionCheck ~= Private.IsAchievementForPlayerFaction then
+		cache = { charDB = charDB, accountDB = accountDB, faction = faction, factionCheck = Private.IsAchievementForPlayerFaction, at = {}, completed = {}, quantity = {}, required = {} };
+		crossPassCache = cache;
+	end
+	return cache;
+end
+
+local function IsCrossPassCacheable(achievementID)
+	local info = GetCrossPassInfo(achievementID);
+	if not info then
+		return false;
+	end
+	local resolvers = Achievements.criteriaResolvers;
+	local handlers, savedOnly, cacheBacked = resolvers.criteriaTypeHandlers, resolvers.savedOnlyCriteriaTypeHandlers, resolvers.cacheBackedCriteriaTypeHandlers or {};
+	for index = 1, #info do
+		local criteriaType = info[index];
+		if type(criteriaType) == "number" and handlers[criteriaType] ~= savedOnly[criteriaType] then
+			local entry = cacheBacked[criteriaType];
+			if not entry or handlers[criteriaType] ~= entry.handler then
+				return false;
+			end
+		end
+	end
+	return true;
+end
+
+local function IsCrossPassEntryValid(cache, achievementID)
+	local at = cache.at[achievementID];
+	if not at then
+		return false;
+	end
+	local stamps = Private.criteriaTypeStamps;
+	if (stamps.all or 0) > at then
+		return false;
+	end
+	local info = GetCrossPassInfo(achievementID);
+	for index = 1, #info do
+		if (stamps[info[index]] or 0) > at then
+			return false;
+		end
+	end
+	return IsCrossPassCacheable(achievementID);
+end
+
 local function AddCriteriaRefreshTypes(criteriaTypes)
 	if criteriaTypes == nil then
 		return;
@@ -487,11 +635,7 @@ local function GetCriteriaInfoRecord(achievementID, criteriaIndex, criteriaTreeI
 	};
 end
 
-function Achievements.EvaluateAchievementCriteriaState(achievementID)
-	if evaluatingAchievements[achievementID] then
-		return nil;
-	end
-
+local function EvaluateAchievementCriteriaStateUncached(achievementID)
 	local achievement = ACHIEVEMENT_DATA[achievementID];
 	local criteriaTreeID = GetAchievementCriteriaRootID(achievement);
 	if not achievement or not Private.IsAchievementForPlayerFaction(achievement) then
@@ -518,6 +662,68 @@ function Achievements.EvaluateAchievementCriteriaState(achievementID)
 	end
 
 	return criteriaResult.completed == true, nil, nil, nil, criteriaResult.quantity or 0, criteriaResult.requiredQuantity or 1;
+end
+
+-- One evaluation per achievement per pass; results that hit the cycle guard or saw a completion are not kept.
+function Achievements.EvaluateAchievementCriteriaState(achievementID)
+	if evaluatingAchievements[achievementID] then
+		evaluationGuardHits = evaluationGuardHits + 1;
+		return nil;
+	end
+	local memo = refreshEvaluationMemo;
+	if memo and memo.at ~= GetTime() then
+		memo = nil;
+		refreshEvaluationMemo = nil;
+	end
+	if not memo then
+		return EvaluateAchievementCriteriaStateUncached(achievementID);
+	end
+	if memo.generation ~= Private.completionGeneration then
+		memo.generation = Private.completionGeneration;
+		memo.completed, memo.quantity, memo.required = {}, {}, {};
+	end
+	local cached = memo.completed[achievementID];
+	if cached ~= nil then
+		if cached == MEMO_NIL then
+			return nil;
+		end
+		return cached, nil, nil, nil, memo.quantity[achievementID], memo.required[achievementID];
+	end
+	local cross = memo.cross;
+	if cross and IsCrossPassEntryValid(cross, achievementID) then
+		cached = cross.completed[achievementID];
+		memo.completed[achievementID] = cached;
+		memo.quantity[achievementID] = cross.quantity[achievementID];
+		memo.required[achievementID] = cross.required[achievementID];
+		if cached == MEMO_NIL then
+			return nil;
+		end
+		return cached, nil, nil, nil, cross.quantity[achievementID], cross.required[achievementID];
+	end
+	local guardHits = evaluationGuardHits;
+	local inputTick = Private.criteriaInputTick;
+	local resolvers = Achievements.criteriaResolvers;
+	local parentVolatile = resolvers.evaluationVolatile;
+	resolvers.evaluationVolatile = false;
+	local completed, month, day, year, quantity, requiredQuantity = EvaluateAchievementCriteriaStateUncached(achievementID);
+	local volatile = resolvers.evaluationVolatile;
+	resolvers.evaluationVolatile = parentVolatile or volatile;
+	if evaluationGuardHits == guardHits and memo.generation == Private.completionGeneration and refreshEvaluationMemo == memo and month == nil and day == nil and year == nil then
+		if completed == nil then
+			memo.completed[achievementID] = MEMO_NIL;
+		else
+			memo.completed[achievementID] = completed;
+			memo.quantity[achievementID] = quantity;
+			memo.required[achievementID] = requiredQuantity;
+		end
+		if cross and completed ~= true and not volatile and crossPassCache == cross and IsCrossPassCacheable(achievementID) then
+			cross.at[achievementID] = inputTick;
+			cross.completed[achievementID] = memo.completed[achievementID];
+			cross.quantity[achievementID] = quantity;
+			cross.required[achievementID] = requiredQuantity;
+		end
+	end
+	return completed, month, day, year, quantity, requiredQuantity;
 end
 
 function Achievements.GetStatisticQuantityValue(statisticID)
@@ -686,15 +892,57 @@ function Achievements.GetAchievementInfoFromCriteria(criteriaID)
 	return nil;
 end
 
+local function GetRefreshCandidateOwner(achievementID)
+	local owner = refreshCandidateOwner[achievementID];
+	if owner == nil then
+		local achievement = ACHIEVEMENT_DATA[achievementID];
+		if not achievement or Private.IsStatisticAchievement(achievement) then
+			owner = false;
+		elseif Private.IsAccountWideAchievement(achievementID) then
+			owner = "account";
+		else
+			owner = "character";
+		end
+		refreshCandidateOwner[achievementID] = owner;
+	end
+	return owner;
+end
+
+local function IsAchievementOpenForRefresh(achievementID, accountDB, characterDB)
+	local owner = GetRefreshCandidateOwner(achievementID);
+	if not owner then
+		return false;
+	end
+	local db = owner == "account" and accountDB or characterDB;
+	local completions = type(db) == "table" and db.completed;
+	local record = completions and completions[achievementID];
+	if record == nil then
+		return true;
+	end
+	local stamp = knownCompleteStamps[achievementID];
+	if knownCompleteRecords[achievementID] == record and stamp and type(record) == "table" and stamp[1] == record._i and stamp[2] == record.ts then
+		return false;
+	end
+	local savedCompletions = Private.GetSavedCompletions(achievementID);
+	record = savedCompletions[achievementID];
+	if Private.IsSavedCompletionComplete(record) then
+		knownCompleteRecords[achievementID] = record;
+		knownCompleteStamps[achievementID] = { record._i, record.ts };
+		return false;
+	end
+	return true;
+end
+
 local function RefreshCriteriaAchievementIDs(achievementIDs, showAlerts, scope)
-	local startedAt = GetDebugMilliseconds();
+	local debugEnabled = IsCriteriaDebugEnabled();
+	local startedAt = debugEnabled and GetDebugMilliseconds();
 	local evaluatedCount = 0;
 	local completedCount = 0;
+	refreshEvaluationMemo = { at = GetTime(), generation = Private.completionGeneration, completed = {}, quantity = {}, required = {}, cross = PrepareCrossPassCache() };
 
+	local accountDB, characterDB = rawget(_G, "AchievementsDB"), rawget(_G, "AchievementsCharacterDB");
 	for _, achievementID in ipairs(achievementIDs) do
-		local achievement = ACHIEVEMENT_DATA[achievementID];
-		local savedState = Private.GetSavedCompletions(achievementID)[achievementID];
-		if achievement and not Private.IsStatisticAchievement(achievement) and not Private.IsSavedCompletionComplete(savedState) then
+		if IsAchievementOpenForRefresh(achievementID, accountDB, characterDB) then
 			evaluatedCount = evaluatedCount + 1;
 			local completed = Achievements.EvaluateAchievementCriteriaState(achievementID);
 			if completed then
@@ -709,10 +957,26 @@ local function RefreshCriteriaAchievementIDs(achievementIDs, showAlerts, scope)
 		Private.DispatchFrameEvent(rawget(_G, "AchievementsFrameAchievements"), "CRITERIA_UPDATE");
 		Private.DispatchFrameEvent(rawget(_G, "AchievementsFrameStats"), "CRITERIA_UPDATE");
 	end
-	if Achievements.WatchFrame_Update then
+	-- A typed pass changes the tracker only through its own achievements or a completion.
+	local updateTracker = scope ~= "criteria-types" or completedCount > 0;
+	if not updateTracker then
+		local tracked = Private.state and Private.state.trackedAchievements;
+		if tracked and next(tracked) ~= nil then
+			for _, achievementID in ipairs(achievementIDs) do
+				if tracked[achievementID] then
+					updateTracker = true;
+					break;
+				end
+			end
+		end
+	end
+	if updateTracker and Achievements.WatchFrame_Update then
 		Achievements.WatchFrame_Update();
 	end
-	DebugCriteria("refresh showAlerts=" .. tostring(showAlerts == true) .. " scope=" .. tostring(scope or "all") .. " evaluated=" .. tostring(evaluatedCount) .. " completed=" .. tostring(completedCount) .. " ms=" .. string.format("%.1f", GetDebugMilliseconds() - startedAt));
+	refreshEvaluationMemo = nil;
+	if debugEnabled then
+		DebugCriteria("refresh showAlerts=" .. tostring(showAlerts == true) .. " scope=" .. tostring(scope or "all") .. " evaluated=" .. tostring(evaluatedCount) .. " completed=" .. tostring(completedCount) .. " ms=" .. string.format("%.1f", GetDebugMilliseconds() - startedAt));
+	end
 end
 
 function Achievements.RefreshCriteriaAchievements(showAlerts)
@@ -720,6 +984,7 @@ function Achievements.RefreshCriteriaAchievements(showAlerts)
 		Achievements.ScheduleCriteriaRefresh(showAlerts, 0.15, "direct");
 		return;
 	end
+	runningScheduledCriteriaRefresh = nil;
 	RefreshCriteriaAchievementIDs(GetAllAchievementIDs(), showAlerts, "all");
 end
 
@@ -728,6 +993,7 @@ function Achievements.RefreshCriteriaAchievementsForCriteriaTypes(criteriaTypes,
 		Achievements.ScheduleCriteriaTypeRefresh(criteriaTypes, showAlerts, 0.15, "criteria-type");
 		return;
 	end
+	runningScheduledCriteriaRefresh = nil;
 	local normalizedTypes = {};
 	if type(criteriaTypes) == "table" then
 		for key, value in pairs(criteriaTypes) do
@@ -745,70 +1011,103 @@ function Achievements.RefreshCriteriaAchievementsForCriteriaTypes(criteriaTypes,
 	RefreshCriteriaAchievementIDs(BuildAchievementIDListForCriteriaTypes(normalizedTypes), showAlerts, "criteria-types");
 end
 
+local function IsPlayerInCombat()
+	return InCombatLockdown ~= nil and InCombatLockdown() == true;
+end
+
+local function GetFullRefreshInterval()
+	if Private.suppressFirstLoginAchievementNotifications == true or (Private.silentBackfillDepth or 0) > 0 then
+		return 0;
+	end
+	return IsPlayerInCombat() and FULL_REFRESH_COMBAT_INTERVAL or FULL_REFRESH_MIN_INTERVAL;
+end
+
+local function FinishScheduledCriteriaRefresh(completionGeneration)
+	runningScheduledCriteriaRefresh = nil;
+	-- Metas, point totals and special achievements may depend on what this pass completed.
+	if Private.completionGeneration ~= completionGeneration then
+		Achievements.ScheduleCriteriaRefresh(false, 0.15, "completion");
+	end
+end
+
+local function RunScheduledFullCriteriaRefresh()
+	fullRefreshTimerPending = nil;
+	if not pendingCriteriaRefreshFull then
+		return;
+	end
+	local showAlerts = pendingCriteriaRefreshShowAlerts == true;
+	pendingCriteriaRefreshFull = nil;
+	pendingCriteriaRefreshShowAlerts = nil;
+	pendingCriteriaRefreshTypes = nil;
+	if IsCriteriaDebugEnabled() then
+		DebugCriteria("scheduled full refresh showAlerts=" .. tostring(showAlerts) .. " reasons=" .. TakeCriteriaRefreshReasons());
+	end
+	lastFullRefreshAt = GetTime();
+	local completionGeneration = Private.completionGeneration;
+	runningScheduledCriteriaRefresh = true;
+	Achievements.RefreshCriteriaAchievements(showAlerts);
+	FinishScheduledCriteriaRefresh(completionGeneration);
+end
+
+local function RunScheduledTypedCriteriaRefresh()
+	typedRefreshTimerPending = nil;
+	local criteriaTypes = pendingCriteriaRefreshTypes;
+	if not criteriaTypes then
+		return;
+	end
+	-- A full pass due right after this one covers the types.
+	if fullRefreshTimerPending and fullRefreshDueAt and fullRefreshDueAt - GetTime() <= TYPED_REFRESH_MERGE_WINDOW then
+		return;
+	end
+	local showAlerts = pendingCriteriaRefreshShowAlerts == true;
+	pendingCriteriaRefreshTypes = nil;
+	if not pendingCriteriaRefreshFull then
+		pendingCriteriaRefreshShowAlerts = nil;
+	end
+	if IsCriteriaDebugEnabled() then
+		DebugCriteria("scheduled typed refresh showAlerts=" .. tostring(showAlerts) .. " reasons=" .. TakeCriteriaRefreshReasons());
+	end
+	local completionGeneration = Private.completionGeneration;
+	runningScheduledCriteriaRefresh = true;
+	Achievements.RefreshCriteriaAchievementsForCriteriaTypes(criteriaTypes, showAlerts);
+	FinishScheduledCriteriaRefresh(completionGeneration);
+end
+
+-- Full passes keep a minimum gap (longer in combat); requests inside the gap merge into one trailing pass.
 function Achievements.ScheduleCriteriaRefresh(showAlerts, delay, reason)
 	if showAlerts then
 		pendingCriteriaRefreshShowAlerts = true;
 	end
 	pendingCriteriaRefreshFull = true;
 	AddCriteriaRefreshReason(reason);
-	if pendingCriteriaRefresh then
-		DebugCriteria("refresh coalesced reason=" .. tostring(reason or "?") .. " showAlerts=" .. tostring(showAlerts == true));
+	if fullRefreshTimerPending then
 		return;
 	end
-	pendingCriteriaRefresh = true;
-	local function RunScheduledCriteriaRefresh()
-		local scheduledShowAlerts = pendingCriteriaRefreshShowAlerts == true;
-		local scheduledFull = pendingCriteriaRefreshFull == true;
-		local scheduledTypes = pendingCriteriaRefreshTypes;
-		local reasons = table.concat(pendingCriteriaRefreshReasons, ",");
-		pendingCriteriaRefresh = nil;
-		pendingCriteriaRefreshFull = nil;
-		pendingCriteriaRefreshShowAlerts = nil;
-		pendingCriteriaRefreshReasons = {};
-		pendingCriteriaRefreshTypes = nil;
-		DebugCriteria("scheduled refresh run showAlerts=" .. tostring(scheduledShowAlerts) .. " reasons=" .. tostring(reasons));
-		runningScheduledCriteriaRefresh = true;
-		if scheduledFull or not scheduledTypes then
-			Achievements.RefreshCriteriaAchievements(scheduledShowAlerts);
-		else
-			Achievements.RefreshCriteriaAchievementsForCriteriaTypes(scheduledTypes, scheduledShowAlerts);
-		end
-		runningScheduledCriteriaRefresh = nil;
+	fullRefreshTimerPending = true;
+	local wait = delay or 0.15;
+	if lastFullRefreshAt then
+		wait = math.max(wait, lastFullRefreshAt + GetFullRefreshInterval() - GetTime());
 	end
-	C_Timer.After(delay or 0.15, RunScheduledCriteriaRefresh);
+	fullRefreshDueAt = GetTime() + wait;
+	C_Timer.After(wait, RunScheduledFullCriteriaRefresh);
 end
 
 function Achievements.ScheduleCriteriaTypeRefresh(criteriaTypes, showAlerts, delay, reason)
+	-- Safety net for handlers that read live state outside the requested types.
+	if lastFullRefreshAt and GetTime() - lastFullRefreshAt >= FULL_REFRESH_SAFETY_INTERVAL and not IsPlayerInCombat() then
+		Achievements.ScheduleCriteriaRefresh(showAlerts, delay, reason);
+		return;
+	end
 	if showAlerts then
 		pendingCriteriaRefreshShowAlerts = true;
 	end
 	AddCriteriaRefreshTypes(criteriaTypes);
 	AddCriteriaRefreshReason(reason);
-	if pendingCriteriaRefresh then
-		DebugCriteria("refresh coalesced reason=" .. tostring(reason or "?") .. " showAlerts=" .. tostring(showAlerts == true));
+	if typedRefreshTimerPending then
 		return;
 	end
-	pendingCriteriaRefresh = true;
-	local function RunScheduledCriteriaRefresh()
-		local scheduledShowAlerts = pendingCriteriaRefreshShowAlerts == true;
-		local scheduledFull = pendingCriteriaRefreshFull == true;
-		local scheduledTypes = pendingCriteriaRefreshTypes;
-		local reasons = table.concat(pendingCriteriaRefreshReasons, ",");
-		pendingCriteriaRefresh = nil;
-		pendingCriteriaRefreshFull = nil;
-		pendingCriteriaRefreshShowAlerts = nil;
-		pendingCriteriaRefreshReasons = {};
-		pendingCriteriaRefreshTypes = nil;
-		DebugCriteria("scheduled refresh run showAlerts=" .. tostring(scheduledShowAlerts) .. " reasons=" .. tostring(reasons));
-		runningScheduledCriteriaRefresh = true;
-		if scheduledFull or not scheduledTypes then
-			Achievements.RefreshCriteriaAchievements(scheduledShowAlerts);
-		else
-			Achievements.RefreshCriteriaAchievementsForCriteriaTypes(scheduledTypes, scheduledShowAlerts);
-		end
-		runningScheduledCriteriaRefresh = nil;
-	end
-	C_Timer.After(delay or 0.15, RunScheduledCriteriaRefresh);
+	typedRefreshTimerPending = true;
+	C_Timer.After(delay or 0.15, RunScheduledTypedCriteriaRefresh);
 end
 
 function Achievements.GetSummaryAchievementIDs()

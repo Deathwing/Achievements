@@ -496,6 +496,29 @@ local function SendResponsePacket(message, target, shouldLog, preserveTargetReal
 	return ok, result;
 end
 
+-- Built once per 30 s (or per completion) and resent to every requester, so request bursts cost only the sends.
+local RESPONSE_CACHE_SECONDS = 30;
+local responseCache;
+
+local function GetCompareResponse()
+	local now = GetTime();
+	local cache = responseCache;
+	if cache and cache.completionGeneration == Private.completionGeneration and now - cache.builtAt < RESPONSE_CACHE_SECONDS then
+		return cache;
+	end
+	local entries, count, points = BuildLocalCompletionList();
+	cache = {
+		builtAt = now,
+		completionGeneration = Private.completionGeneration,
+		count = count,
+		points = points,
+		chunks = PackEntriesIntoChunks(entries),
+		statisticChunks = PackStatisticEntriesIntoChunks(BuildLocalStatisticList()),
+	};
+	responseCache = cache;
+	return cache;
+end
+
 local function HandleIncomingRequest(senderName)
 	local preserveTargetRealm = NameIncludesRealm(senderName);
 	local target = NormaliseName(senderName, preserveTargetRealm);
@@ -503,9 +526,8 @@ local function HandleIncomingRequest(senderName)
 	if not target then
 		return;
 	end
-	local entries, count, points = BuildLocalCompletionList();
-	local chunks = PackEntriesIntoChunks(entries);
-	local statisticChunks = PackStatisticEntriesIntoChunks(BuildLocalStatisticList());
+	local response = GetCompareResponse();
+	local count, points, chunks, statisticChunks = response.count, response.points, response.chunks, response.statisticChunks;
 
 	DebugCompare("incoming response target=" .. DebugValue(target) .. " achievements=" .. tostring(count) .. " chunks=" .. tostring(#chunks) .. " statisticChunks=" .. tostring(#statisticChunks));
 	SendResponsePacket(

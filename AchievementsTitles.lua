@@ -223,6 +223,11 @@ local function IsNativeTitleKnown(title)
 	return ok and known == true;
 end
 
+-- Titles come from awarded achievements only; evaluating criteria here would award from a UI path.
+local function IsAchievementEarned(achievementID)
+	return Private.IsSavedCompletionComplete(Private.GetSavedCompletions(achievementID)[achievementID]) == true;
+end
+
 local function FindCompletedAchievementForTitle(titleID)
 	titleID = tonumber(titleID);
 	if not titleID then
@@ -231,7 +236,7 @@ local function FindCompletedAchievementForTitle(titleID)
 	for achievementID, achievement in pairs(ACHIEVEMENT_DATA) do
 		if ResolveAchievementTitleID(achievement) == titleID
 			and (not Private.IsAchievementForPlayerFaction or Private.IsAchievementForPlayerFaction(achievement))
-			and Private.IsAchievementCompleted and Private.IsAchievementCompleted(achievementID) then
+			and IsAchievementEarned(achievementID) then
 			return achievementID;
 		end
 	end
@@ -1121,7 +1126,7 @@ function Achievements.GetEarnedAddonTitles()
 		local title = titleID and TITLE_DATA[titleID];
 		if title and not seenTitles[titleID]
 			and (not Private.IsAchievementForPlayerFaction or Private.IsAchievementForPlayerFaction(achievement))
-			and Private.IsAchievementCompleted and Private.IsAchievementCompleted(achievementID) then
+			and IsAchievementEarned(achievementID) then
 			seenTitles[titleID] = true;
 			titles[#titles + 1] = {
 				id = titleID,
@@ -1293,6 +1298,24 @@ function Achievements.hookAddonTitles()
 	end
 end
 
+local titleBroadcastPending;
+local titleBroadcastForced;
+
+local function ScheduleTitleBroadcast(force)
+	if force then
+		titleBroadcastForced = true;
+	end
+	if titleBroadcastPending then
+		return;
+	end
+	titleBroadcastPending = true;
+	CallAfter(3, function()
+		local forced = titleBroadcastForced == true;
+		titleBroadcastPending, titleBroadcastForced = nil, nil;
+		SendTitleBroadcast(forced);
+	end);
+end
+
 local titleEventFrame = CreateFrame("Frame");
 	titleEventFrame:RegisterEvent("ADDON_LOADED");
 	titleEventFrame:RegisterEvent("PLAYER_ENTERING_WORLD");
@@ -1318,15 +1341,20 @@ local titleEventFrame = CreateFrame("Frame");
 			end
 			return;
 		end
-		Achievements.hookAddonTitles();
+		local isLoad = event == "ADDON_LOADED" or event == "PLAYER_ENTERING_WORLD";
+		if isLoad then
+			Achievements.hookAddonTitles();
+		end
 		if UpdateVisibleKnownTitleNames then
 			UpdateVisibleKnownTitleNames();
 		end
-		if event == "ADDON_LOADED" or event == "PLAYER_ENTERING_WORLD" or event == "GROUP_ROSTER_UPDATE"
-			or event == "RAID_ROSTER_UPDATE" or event == "GUILD_ROSTER_UPDATE" or event == "PLAYER_GUILD_UPDATE" then
-			CallAfter(3, function()
-				SendTitleBroadcast(true);
-			end);
+		if isLoad then
+			ScheduleTitleBroadcast(true);
+		elseif event == "GROUP_ROSTER_UPDATE" or event == "RAID_ROSTER_UPDATE" or event == "PLAYER_GUILD_UPDATE" then
+			ScheduleTitleBroadcast(false);
+		elseif event == "GUILD_ROSTER_UPDATE" and GetNow() - lastTitleBroadcast >= 60 then
+			-- Guild members who came online since the last broadcast have not seen the title.
+			ScheduleTitleBroadcast(false);
 		end
 	end);
 	titleEventFrame:SetScript("OnUpdate", function(self, elapsed)
@@ -1340,7 +1368,14 @@ local titleEventFrame = CreateFrame("Frame");
 			Achievements.hookAddonTitles();
 		end
 		if PaperDollFrame and PaperDollFrame:IsVisible() then
-			Achievements.UpdateAddonTitleDropdown(PaperDollFrame);
+			local generation = Private.completionGeneration;
+			local currentTitle = GetCurrentTitle and GetCurrentTitle() or nil;
+			if not self.titleSheetShown or self.titleSheetGeneration ~= generation or self.titleSheetCurrentTitle ~= currentTitle then
+				self.titleSheetShown, self.titleSheetGeneration, self.titleSheetCurrentTitle = true, generation, currentTitle;
+				Achievements.UpdateAddonTitleDropdown(PaperDollFrame);
+			end
+		else
+			self.titleSheetShown = nil;
 		end
 		self.titleNameplatePollElapsed = (self.titleNameplatePollElapsed or 0) + pollElapsed;
 		if self.titleNameplatePollElapsed >= 2 and UpdateVisibleKnownTitleNames then

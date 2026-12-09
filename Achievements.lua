@@ -492,6 +492,7 @@ end
 local trackedAchievements = GetTrackedAchievements();
 local comparisonUnit;
 local achievementUICache = {};
+Private.completionGeneration = 0;
 
 local function InvalidateAchievementUICache()
 	achievementUICache = {};
@@ -818,11 +819,57 @@ local function ComputeLegacySavedRecordIntegrity(record, namespace, key, account
 	return tostring(SAVED_RECORD_INTEGRITY_VERSION) .. ":" .. HashSavedRecordPayload(BuildSavedRecordPayload(record, namespace, key, GetLegacySavedRecordOwner(accountWide), ...));
 end
 
+-- Seals already checked this session, keyed by record; an entry is reused only while every hashed field is unchanged.
+Private.sealCache = {
+	records = setmetatable({}, { __mode = "k" }),
+	completions = setmetatable({}, { __mode = "k" }),
+};
+
+function Private.RememberSavedRecordSeal(record, namespace, key)
+	local entry = Private.sealCache.records[record];
+	if not entry then
+		entry = {};
+		Private.sealCache.records[record] = entry;
+	end
+	entry[1], entry[2], entry[3], entry[4], entry[5] = record._integrity, record.quantity, record.completed, namespace, key;
+end
+
+-- Every accepted progress write is sealed, so sealing stamps the cross-pass cache; nil stamps every type.
+Private.criteriaInputTick = 0;
+Private.criteriaTypeStamps = {};
+
+function Private.MarkCriteriaTypeChanged(criteriaType)
+	local tick = Private.criteriaInputTick + 1;
+	Private.criteriaInputTick = tick;
+	criteriaType = tonumber(criteriaType);
+	if criteriaType then
+		Private.criteriaTypeStamps[criteriaType] = tick;
+	else
+		Private.criteriaTypeStamps.all = tick;
+	end
+end
+
+function Private.MarkCriteriaSourceChanged(source)
+	local tick = Private.criteriaInputTick + 1;
+	Private.criteriaInputTick = tick;
+	Private.criteriaTypeStamps[source] = tick;
+end
+
 function Private.SealSavedRecord(record, namespace, key, accountWide, ...)
 	if type(record) ~= "table" then
 		return nil;
 	end
+	if namespace == "criteria" then
+		local criteria = Private.data.criteria[tonumber(key)];
+		Private.MarkCriteriaTypeChanged(criteria and criteria.type);
+	elseif namespace == "criteriaAsset" then
+		Private.MarkCriteriaTypeChanged(string.match(tostring(key), "^(%d+):"));
+	end
 	record._integrity = ComputeSavedRecordIntegrity(record, namespace, key, ...);
+	local field1, field2, field3 = ...;
+	if field1 == "quantity" and field2 == "completed" and field3 == nil then
+		Private.RememberSavedRecordSeal(record, namespace, key);
+	end
 	return record._integrity;
 end
 
@@ -830,13 +877,26 @@ function Private.ValidateSavedRecord(record, namespace, key, accountWide, ...)
 	if type(record) ~= "table" then
 		return false;
 	end
-	if record._integrity == ComputeSavedRecordIntegrity(record, namespace, key, ...) then
-		return true;
+	local field1, field2, field3 = ...;
+	local cacheable = field1 == "quantity" and field2 == "completed" and field3 == nil;
+	local integrity = record._integrity;
+	if cacheable and integrity ~= nil then
+		local entry = Private.sealCache.records[record];
+		if entry and entry[1] == integrity and entry[2] == record.quantity and entry[3] == record.completed and entry[4] == namespace and entry[5] == key then
+			return true;
+		end
 	end
 	-- Accept records sealed by the older owner-based format so existing progress
 	-- is preserved across the upgrade; callers re-seal with the new format on the
 	-- next write.
-	return record._integrity == ComputeLegacySavedRecordIntegrity(record, namespace, key, accountWide, ...);
+	if integrity == ComputeSavedRecordIntegrity(record, namespace, key, ...)
+		or integrity == ComputeLegacySavedRecordIntegrity(record, namespace, key, accountWide, ...) then
+		if cacheable then
+			Private.RememberSavedRecordSeal(record, namespace, key);
+		end
+		return true;
+	end
+	return false;
 end
 
 function Private.ReportSavedIntegrityFailure(namespace)
@@ -889,11 +949,21 @@ local function IsSavedCompletionComplete(savedState)
 	return GetSavedCompletionTimestamp(savedState) ~= nil;
 end
 
+function Private.RememberSavedCompletionSeal(achievementID, savedState)
+	local entry = Private.sealCache.completions[savedState];
+	if not entry then
+		entry = {};
+		Private.sealCache.completions[savedState] = entry;
+	end
+	entry[1], entry[2], entry[3] = savedState._i, savedState.ts, achievementID;
+end
+
 local function SealSavedCompletion(achievementID, savedState)
 	if type(savedState) ~= "table" then
 		return nil;
 	end
 	savedState._i = ComputeSavedRecordIntegrity(savedState, "completion", achievementID, "ts");
+	Private.RememberSavedCompletionSeal(achievementID, savedState);
 	return savedState._i;
 end
 
@@ -913,14 +983,21 @@ local function ValidateSavedCompletion(achievementID, savedState, savedCompletio
 		return nil;
 	end
 
+	local seal = savedState._i;
+	local entry = seal ~= nil and Private.sealCache.completions[savedState];
+	if entry and entry[1] == seal and entry[2] == savedState.ts and entry[3] == achievementID then
+		return savedState;
+	end
+
 	local timestamp = NormalizeCompletionTimestamp(savedState.ts);
 	if timestamp then
 		savedState.ts = timestamp;
-		local accountWide = IsAccountWideAchievement(achievementID);
-		if savedState._i == ComputeSavedRecordIntegrity(savedState, "completion", achievementID, "ts")
-			or savedState._i == ComputeLegacySavedRecordIntegrity(savedState, "completion", achievementID, accountWide, "ts") then
+		local currentSeal = ComputeSavedRecordIntegrity(savedState, "completion", achievementID, "ts");
+		if seal == currentSeal
+			or seal == ComputeLegacySavedRecordIntegrity(savedState, "completion", achievementID, IsAccountWideAchievement(achievementID), "ts") then
 			-- Re-seal legacy/owner-based records with the new stable format.
-			savedState._i = ComputeSavedRecordIntegrity(savedState, "completion", achievementID, "ts");
+			savedState._i = currentSeal;
+			Private.RememberSavedCompletionSeal(achievementID, savedState);
 			return savedState;
 		end
 	end
@@ -928,6 +1005,7 @@ local function ValidateSavedCompletion(achievementID, savedState, savedCompletio
 	if savedCompletions then
 		savedCompletions[achievementID] = nil;
 	end
+	Private.completionGeneration = Private.completionGeneration + 1;
 	InvalidateAchievementUICache();
 	Private.ReportSavedIntegrityFailure("achievement completion");
 	return nil;
@@ -1533,6 +1611,7 @@ local function MarkAchievementComplete(achievementID, showAlert)
 		savedState = savedState or {};
 		WriteSavedCompletion(achievementID, savedState, GetCurrentCompletionTimestamp());
 		savedCompletions[achievementID] = savedState;
+		Private.completionGeneration = Private.completionGeneration + 1;
 		InvalidateAchievementUICache();
 		if trackedAchievements[achievementID] then
 			trackedAchievements[achievementID] = nil;
@@ -1649,24 +1728,38 @@ local function ShouldDisplaySupercedeStage(achievementID)
 	return not previousAchievementID or IsAchievementCompleted(previousAchievementID);
 end
 
+-- Category parents are static data, so each (category, ancestor) answer is kept.
+Private.categoryDescendantCache = {};
+
 local function IsCategoryDescendantOf(categoryID, ancestorID)
+	local byAncestor = ancestorID ~= nil and categoryID ~= nil and Private.categoryDescendantCache[ancestorID];
+	if byAncestor and byAncestor[categoryID] ~= nil then
+		return byAncestor[categoryID];
+	end
+
+	local result = false;
 	local currentCategoryID = categoryID;
 	local seenCategories = {};
 	while CATEGORY_DATA[currentCategoryID] and not seenCategories[currentCategoryID] do
 		if currentCategoryID == ancestorID then
-			return true;
+			result = true;
+			break;
 		end
 
 		seenCategories[currentCategoryID] = true;
 		local parentID = CATEGORY_DATA[currentCategoryID].parent;
 		if parentID == -1 then
-			return false;
+			break;
 		end
 
 		currentCategoryID = parentID;
 	end
 
-	return false;
+	if ancestorID ~= nil and categoryID ~= nil then
+		Private.categoryDescendantCache[ancestorID] = Private.categoryDescendantCache[ancestorID] or {};
+		Private.categoryDescendantCache[ancestorID][categoryID] = result;
+	end
+	return result;
 end
 
 local function IsStatisticAchievement(achievement)
@@ -1873,6 +1966,10 @@ local function CountAllStatistics()
 end
 
 local function GetCompletedAchievementPoints()
+	if achievementUICache.completedPoints then
+		return achievementUICache.completedPoints;
+	end
+	local completionGeneration = Private.completionGeneration;
 	local points = 0;
 	for achievementID, achievement in pairs(ACHIEVEMENT_DATA) do
 		if not IsInternalAchievement(achievement) and not IsStatisticAchievement(achievement) and not IsFeatOfStrengthAchievement(achievement) and IsAchievementCompleted(achievementID) then
@@ -1880,6 +1977,10 @@ local function GetCompletedAchievementPoints()
 		end
 	end
 
+	-- A total that saw a completion mid-count may be short; recount next time.
+	if completionGeneration == Private.completionGeneration then
+		achievementUICache.completedPoints = points;
+	end
 	return points;
 end
 
