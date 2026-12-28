@@ -17,9 +17,10 @@ local ENGAGED_WINDOW = 300;
 local COMBAT_GRACE = 3;
 local RECAP_ATTEMPTS = 8;
 local RECAP_RETRY_DELAY = 0.25;
-local RECAP_MAX_AGE = 30;
+local RECAP_MAX_AGE = 10;
 local PRUNE_INTERVAL = 60;
 local PENDING_DEAD_WINDOW = 30;
+local SOLO_LOOT_WINDOW = 60;
 local METER_SESSION_WINDOW = 3600;
 local NAME_CACHE_LIMIT = 2000;
 local GATHER_CAST_WINDOW = 10;
@@ -38,6 +39,10 @@ local GATHER_LOOT_SPELLS = {
 local creditedKills = {};
 local creditedCreatureAt = {};
 local blindCredits = {};
+local recentXPChecks = {};
+local pendingXP = {};
+local TOTAL_KILL_CRITERION = 4944;
+local XP_KILL_CRITERION = 4946;
 local engagedUnits = {};
 local pendingDeadUnits = {};
 local creatureIDByName = {};
@@ -52,7 +57,7 @@ local incomingAuraAssets;
 local knownIncomingAuras = {};
 local meterTotals = {};
 local pendingMeterSessions = {};
-local pendingDeath = false;
+local pendingDeath;
 local gatherCast;
 local gatherLootWindow = false;
 local lootedCorpses = {};
@@ -146,7 +151,10 @@ local function SaveBlindCredits(now, serverNow)
 			if now - token.at <= token.window then
 				saved = saved or {};
 				saved[creatureID] = saved[creatureID] or {};
-				table.insert(saved[creatureID], { at = serverNow - math.floor(now - token.at), match = token.match, window = token.window });
+				table.insert(saved[creatureID], {
+					at = serverNow - math.floor(now - token.at), match = token.match, window = token.window,
+					xpAt = token.xpAt and serverNow - math.floor(now - token.xpAt),
+				});
 			end
 		end
 	end
@@ -165,7 +173,11 @@ local function RestoreBlindCredits(saved, now, serverNow)
 				local window = savedAt and math.min(tonumber(token.window) or 0, BLIND_ENCOUNTER.window);
 				if savedAt and serverNow - savedAt <= window then
 					blindCredits[creatureID] = blindCredits[creatureID] or {};
-					table.insert(blindCredits[creatureID], { at = now - math.max(serverNow - savedAt, 0), match = math.min(tonumber(token.match) or 0, window), window = window });
+					local xpAt = tonumber(token.xpAt);
+					table.insert(blindCredits[creatureID], {
+						at = now - math.max(serverNow - savedAt, 0), match = math.min(tonumber(token.match) or 0, window), window = window,
+						xpAt = xpAt and now - math.max(serverNow - xpAt, 0),
+					});
 				end
 			end
 		end
@@ -181,6 +193,7 @@ local function SaveKillCredit()
 	local now, serverNow = GetTime(), GetServerTime();
 	local saved = {
 		lootedCorpses = SaveEntries(lootedCorpses, now, serverNow, LOOTED_CORPSE_WINDOW),
+		tapDeniedUnits = SaveEntries(tapDeniedUnits, now, serverNow, LOOTED_CORPSE_WINDOW),
 		creditedKills = SaveEntries(creditedKills, now, serverNow, KILL_DEDUPE_WINDOW),
 		creditedCreatureAt = SaveEntries(creditedCreatureAt, now, serverNow, KILL_DEDUPE_WINDOW),
 		blindCredits = SaveBlindCredits(now, serverNow),
@@ -196,6 +209,7 @@ local function RestoreKillCredit()
 	end
 	local now, serverNow = GetTime(), GetServerTime();
 	RestoreEntries(lootedCorpses, saved.lootedCorpses, now, serverNow, LOOTED_CORPSE_WINDOW);
+	RestoreEntries(tapDeniedUnits, saved.tapDeniedUnits, now, serverNow, LOOTED_CORPSE_WINDOW);
 	RestoreEntries(creditedKills, saved.creditedKills, now, serverNow, KILL_DEDUPE_WINDOW);
 	RestoreEntries(creditedCreatureAt, saved.creditedCreatureAt, now, serverNow, KILL_DEDUPE_WINDOW);
 	RestoreBlindCredits(saved.blindCredits, now, serverNow);
@@ -207,30 +221,146 @@ local function ScheduleRefresh(refreshTypes, reason)
 	end
 end
 
--- A corpse not seen alive since the token may be its kill; the matching token that ends first is used up.
-local function TakeBlindCredit(creatureID, now, fromLoot, aliveAt)
+-- A solo dungeon can hide unit identities but still show a named XP kill.
+-- A corpse normally corroborates the kill. Empty loot needs an independent XP gain.
+local soloFight;
+local function SoloInstance()
+	local _, kind, _, _, _, _, _, id = GetInstanceInfo();
+	if IsSecret(kind) or kind ~= "party" or IsSecret(id) or type(id) ~= "number" or id <= 0 then return; end
+	local grouped = IsInGroup();
+	if not IsSecret(grouped) and grouped == false then return id; end
+end
+
+local function PlayerXP()
+	local ok, xp = pcall(UnitXP, "player");
+	if ok and not IsSecret(xp) and type(xp) == "number" then return xp; end
+end
+
+local function ObserveSoloTarget()
+	local fight = soloFight;
+	if not fight or not fight.startXP or not UnitExists("target") then return; end
+	local denied, dead, hostile = UnitIsTapDenied("target"), UnitIsDead("target"), UnitCanAttack("player", "target");
+	if not IsSecret(UnitGUID("target")) or not IsSecret(UnitName("target")) or IsSecret(denied) or denied ~= false then
+		fight.startXP = nil;
+	elseif not fight.line and not IsSecret(dead) and dead == false and not IsSecret(hostile) and hostile == true then
+		fight.hiddenTarget = true;
+	end
+end
+
+local function ObserveSoloXP()
+	local fight = soloFight;
+	if not fight or not fight.startXP then return; end
+	local xp = PlayerXP();
+	if not xp or xp < fight.startXP or (fight.endXP and xp ~= fight.endXP) then
+		fight.startXP = nil;
+	elseif xp > fight.startXP and not fight.endXP then
+		fight.endXP, fight.xpAt = xp, GetTime();
+	end
+end
+
+local function ExactSoloXP(fight)
+	return fight.hiddenTarget and fight.startXP and fight.endXP and fight.endXP - fight.startXP == fight.amount
+		and math.abs(fight.xpAt - fight.line) <= COMBAT_GRACE and PlayerXP() == fight.endXP;
+end
+
+local function BeginSoloFight()
+	soloFight = nil;
+	local id = SoloInstance();
+	local level = UnitLevel("player");
+	if id and not IsSecret(level) and type(level) == "number" then
+		soloFight = { instance = id, level = level, startXP = PlayerXP() };
+		ObserveSoloTarget();
+	end
+end
+
+local function UnassignedXP(name, amount)
+	if not soloFight then return; end
+	local now = GetTime();
+	if soloFight.line or (soloFight.ended and now - soloFight.ended > COMBAT_GRACE) then
+		soloFight = nil;
+		return;
+	end
+	soloFight.line, soloFight.name, soloFight.amount = now, name, amount;
+end
+
+local function ConfirmSoloLoot()
+	local fight = soloFight;
+	soloFight = nil;
+	if not fight or not fight.ended or not fight.line or math.abs(fight.line - fight.ended) > COMBAT_GRACE
+		or SoloInstance() ~= fight.instance then return; end
+	local level = UnitLevel("player");
+	if IsSecret(level) or level ~= fight.level then return; end
+	if not fight.check then
+		-- An empty window has no GUID. Award only the two aggregate counters.
+		if fight.bossName or fight.guid or fight.sawSlots or not fight.emptyAt
+			or fight.emptyAt - fight.line > SOLO_LOOT_WINDOW or not ExactSoloXP(fight) then return; end
+		for _, id in ipairs({ TOTAL_KILL_CRITERION, XP_KILL_CRITERION }) do
+			local criterion = AchievementsData and AchievementsData.criteria[id];
+			if not criterion or not Resolvers.CriteriaAttemptActive(criterion) then return; end
+		end
+		if not Resolvers.IncrementCriteriaProgress(TOTAL_KILL_CRITERION, 1) then return; end
+	else
+		if fight.check.eligible or (fight.lootAt or fight.check.at) - fight.line > SOLO_LOOT_WINDOW then return; end
+		if fight.bossName and (not fight.lootAt or fight.name ~= fight.bossName or math.abs(fight.check.at - fight.line) > COMBAT_GRACE) then return; end
+		if fight.trivial and not ExactSoloXP(fight) then return; end
+	end
+	if Resolvers.IncrementCriteriaProgress(XP_KILL_CRITERION, 1) then
+		if fight.check then fight.check.eligible = true; end
+		ScheduleRefresh(Resolvers.MarkCriteriaRefreshType(nil, CRITERIA_TYPE.KILL_ANY_NPC), "forever-loot-xp");
+	end
+end
+
+-- A later live engagement after the death event grace period proves a different kill.
+local function TakeBlindCredit(creatureID, now, aliveAt, trivial)
 	local tokens = blindCredits[creatureID];
 	local pick;
 	for index, token in ipairs(tokens or {}) do
 		local age = now - token.at;
-		local matches = age < token.match or (age < token.window and not (aliveAt and aliveAt > token.at));
-		if matches and (not pick or token.at + token.window < tokens[pick].at + tokens[pick].window) then
+		local matches = age < math.min(token.match, NAME_KILL_WINDOW) or (age < token.window and not (aliveAt and aliveAt > token.at));
+		if matches and not (trivial and token.xpAt) and (not pick or token.at + token.window < tokens[pick].at + tokens[pick].window) then
 			pick = index;
 		end
 	end
 	if not pick then
 		return false;
 	end
-	table.remove(tokens, pick);
+	local token = table.remove(tokens, pick);
 	if #tokens == 0 then
 		blindCredits[creatureID] = nil;
 	end
-	return true;
+	return token;
 end
 
-local function CreditCreatureKill(guid, creatureID, blindSource, fromLoot)
+local function TakeLootXP(creatureID, aliveAt, token)
+	for index, check in ipairs(recentXPChecks) do
+		if check.lootAt and check.id == creatureID and (not aliveAt or aliveAt <= check.lootAt) then
+			if token then
+				-- Loot order can differ from kill order. Leave the newer line for a later victim.
+				check.lootAt = math.max(check.lootAt, token.xpAt or 0);
+				return false;
+			end
+			table.remove(recentXPChecks, index);
+			return true;
+		end
+	end
+	if token and aliveAt and aliveAt > (token.xpAt or 0) then
+		for _, id in pairs(pendingXP) do if id == creatureID then return; end end
+		-- A later corpse cannot substantiate repeated XP messages.
+		for index = #recentXPChecks, 1, -1 do
+			local check = recentXPChecks[index];
+			if check.id == creatureID and check.lootAt then table.remove(recentXPChecks, index); end
+		end
+	end
+end
+
+local function CreditCreatureKill(guid, creatureID, blindSource, fromLoot, xpAt)
+	if not fromLoot and blindSource ~= BLIND_ENCOUNTER then soloFight = nil; end
 	local now = GetTime();
 	PruneState(now);
+	while recentXPChecks[1] and now - recentXPChecks[1].at >= NAME_KILL_WINDOW do
+		table.remove(recentXPChecks, 1);
+	end
+	local aliveAt;
 	if guid then
 		if creditedKills[guid] and now - creditedKills[guid] < KILL_DEDUPE_WINDOW then
 			return false;
@@ -241,19 +371,43 @@ local function CreditCreatureKill(guid, creatureID, blindSource, fromLoot)
 		local engaged = engagedUnits[guid];
 		engagedUnits[guid] = nil;
 		pendingDeadUnits[guid] = nil;
-		if TakeBlindCredit(creatureID, now, fromLoot, engaged and engaged.at) then
-			return false;
-		end
+		aliveAt = engaged and engaged.at;
 	else
 		if creditedCreatureAt[creatureID] and now - creditedCreatureAt[creatureID] < blindSource.match then
 			return false;
 		end
 		blindCredits[creatureID] = blindCredits[creatureID] or {};
-		table.insert(blindCredits[creatureID], { at = now, match = blindSource.match, window = blindSource.window });
+		local credit = { at = now, match = blindSource.match, window = blindSource.window, xpAt = xpAt };
+		table.insert(blindCredits[creatureID], credit);
+		if soloFight then soloFight.bossToken = credit; end
 	end
-	creditedCreatureAt[creatureID] = now;
-
 	local ctx = Resolvers.BuildKillCombatContext(UnitGUID("player"), nil, guid, nil, creatureID);
+	-- A confirmed trivial victim cannot consume another same-name kill's XP.
+	local criterion = AchievementsData and AchievementsData.criteria[XP_KILL_CRITERION];
+	local trivial = ctx and ctx.targetFacts and ctx.targetFacts.isTrivial;
+	if trivial == nil and criterion and ctx and not IsSecret(ctx.targetLevel) and ctx.targetLevel
+		and not Resolvers.EvaluateCriteriaModifier(criterion, ctx) then
+		local ok, grey = pcall(Resolvers.IsGreyVictim, guid);
+		trivial = ok and grey;
+	end
+	local token = guid and TakeBlindCredit(creatureID, now, aliveAt, trivial);
+	local lootXP = fromLoot and criterion and not trivial and TakeLootXP(creatureID, aliveAt, token);
+	-- Only the corpse consuming this encounter's own credit can confirm its XP.
+	if fromLoot and soloFight and soloFight.bossName then
+		if token and token == soloFight.bossToken and not trivial then
+			soloFight.lootAt = now;
+		else
+			soloFight = nil;
+		end
+	end
+	if token then return false; end
+	creditedCreatureAt[creatureID] = now;
+	if xpAt or lootXP then ctx.killGrantedXP = true; end
+	if criterion and not trivial and not xpAt and not lootXP and Resolvers.CriteriaAttemptActive(criterion) then
+		local check = { at = now, id = creatureID, eligible = Resolvers.EvaluateCriteriaModifier(criterion, ctx) };
+		table.insert(recentXPChecks, check);
+		if soloFight and (soloFight.bossToken or (guid and soloFight.guid == guid)) then soloFight.check = check; end
+	end
 	local refreshTypes;
 	Resolvers.RecordCriteriaStart(CRITERIA_START_EVENT.KILL_NPC, creatureID);
 	if Resolvers.RecordCombatCriteriaAsset(CRITERIA_TYPE.KILL_NPC, creatureID, 1) then
@@ -316,7 +470,19 @@ local function RememberPlayerUnit(unit, guid)
 	end
 end
 
+local function CheckTap(unit, guid)
+	local denied = UnitIsTapDenied(unit);
+	if IsSecret(denied) or denied then
+		tapDeniedUnits[guid] = GetTime();
+		engagedUnits[guid], pendingDeadUnits[guid] = nil, nil;
+		return false;
+	end
+	tapDeniedUnits[guid] = nil;
+	return true;
+end
+
 local function InspectUnit(unit)
+	if unit == "target" and soloFight then ObserveSoloTarget(); end
 	local guid, creatureID, playerGUID = CreatureGUIDForUnit(unit);
 	if not guid then
 		if playerGUID and UnitIsPlayer(unit) then
@@ -325,19 +491,18 @@ local function InspectUnit(unit)
 		return false;
 	end
 	local now = GetTime();
-	local denied = UnitIsTapDenied(unit);
-	if not IsSecret(denied) then
-		tapDeniedUnits[guid] = denied and now or nil;
-	end
-	if UnitIsDead(unit) then
+	if not CheckTap(unit, guid) then return false; end
+	local dead = UnitIsDead(unit);
+	if IsSecret(dead) then return false; end
+	if dead then
 		if creditedKills[guid] then
 			return false;
 		end
-		if engagedUnits[guid] then
+		if engagedUnits[guid] and now - engagedUnits[guid].at <= ENGAGED_WINDOW then
 			return CreditCreatureKill(guid, creatureID);
 		end
 		local hostile = UnitCanAttack("player", unit) or UnitIsEnemy("player", unit);
-		if hostile and not UnitIsTapDenied(unit) and PlayerInCombatRecently() then
+		if hostile and PlayerInCombatRecently() then
 			pendingDeadUnits[guid] = { creatureID = creatureID, at = now };
 		end
 		return false;
@@ -347,13 +512,14 @@ local function InspectUnit(unit)
 	if not IsSecret(name) and name then
 		creatureIDByName[name] = creatureID;
 	end
-	if not UnitCanAttack("player", unit) or UnitIsTapDenied(unit) then
+	if not UnitCanAttack("player", unit) then
 		return false;
 	end
 	if UnitAffectingCombat(unit) and (UnitTargetsPlayerGroup(unit) or (UnitAffectingCombat("player") and Readable(UnitIsUnit(unit, "target")))) then
 		engagedUnits[guid] = { creatureID = creatureID, at = now };
-		Resolvers.CacheTargetFacts(guid, unit, nil, creatureID);
 	end
+	-- Forever can hide combat details from the pull until only a loot GUID remains.
+	Resolvers.CacheTargetFacts(guid, unit, nil, creatureID);
 	return false;
 end
 
@@ -370,6 +536,7 @@ local function HandleUnitDied(guid)
 	if not creatureID or creatureID == 0 then
 		return false;
 	end
+	if soloFight then soloFight.startXP = nil; end
 	local unit = UnitTokenFromGUID and UnitTokenFromGUID(guid);
 	if not IsSecret(unit) and unit and UnitExists(unit) then
 		return InspectUnitSafe(unit);
@@ -381,19 +548,28 @@ local function HandleUnitDied(guid)
 	return false;
 end
 
-local function RecordEncounterUnits(_, success, encounterUnitStatus)
-	if (success ~= 1 and success ~= true) or type(encounterUnitStatus) ~= "table" then
+local function RecordEncounterUnits(name, success, encounterUnitStatus)
+	if IsSecret(success) or (success ~= 1 and success ~= true) or IsSecret(encounterUnitStatus) or type(encounterUnitStatus) ~= "table" then
+		soloFight = nil;
 		return false;
+	end
+	if soloFight then
+		if soloFight.bossName or #encounterUnitStatus ~= 1 or IsSecret(name) or type(name) ~= "string" or name == "" then
+			soloFight = nil;
+		else
+			soloFight.bossName = name;
+		end
 	end
 	local recorded = false;
 	for _, status in ipairs(encounterUnitStatus) do
 		local creatureID = type(status) == "table" and status.creatureID;
 		local health = type(status) == "table" and status.remainingHealthPercent;
-		local survived = not IsSecret(health) and (tonumber(health) or 0) > 0;
-		if not survived and not IsSecret(creatureID) and creatureID and tonumber(creatureID) and tonumber(creatureID) > 0 then
+		local dead = not IsSecret(health) and tonumber(health) == 0;
+		if dead and not IsSecret(creatureID) and creatureID and tonumber(creatureID) and tonumber(creatureID) > 0 then
 			recorded = CreditCreatureKill(nil, tonumber(creatureID), BLIND_ENCOUNTER) or recorded;
 		end
 	end
+	if not recorded then soloFight = nil; end
 	return recorded;
 end
 
@@ -452,33 +628,73 @@ local function IsGatherLootWindow()
 	return gatherLootWindow;
 end
 
-local function RecordLootSources()
+local function RecordLootSources(event)
 	if not GetNumLootItems or not GetLootSourceInfo then
 		return false;
 	end
 	local gathering = IsGatherLootWindow();
+	if gathering or (soloFight and not (soloFight.line and soloFight.ended)) then soloFight = nil; end
 	local creditable = gathering ~= true and gathering ~= "secret";
 	local recorded = false;
-	for slot = 1, GetNumLootItems() do
+	local slots = GetNumLootItems();
+	if IsSecret(slots) or type(slots) ~= "number" then soloFight = nil; return false; end
+	if soloFight then
+		if slots ~= 0 then
+			soloFight.sawSlots = true;
+		elseif event == "LOOT_READY" then
+			soloFight.emptyReady = true;
+		elseif soloFight.emptyReady then
+			soloFight.emptyAt = GetTime();
+		end
+	end
+	for slot = 1, slots do
 		local ok, sources = pcall(function()
 			return { GetLootSourceInfo(slot) };
 		end);
+		if soloFight and (not ok or IsSecret(sources[1])) then
+			soloFight = nil;
+		elseif soloFight and not sources[1] then
+			-- Auto-loot can clear an individual slot between READY and OPENED.
+			local readable, kind = pcall(GetLootSlotType, slot);
+			if not readable or IsSecret(kind) or not LOOT_SLOT_NONE or kind ~= LOOT_SLOT_NONE then soloFight = nil; end
+		end
 		if ok then
 			for index = 1, #sources, 2 do
 				local guid = sources[index];
+				if soloFight then
+					if IsSecret(guid) or type(guid) ~= "string" or (soloFight.guid and soloFight.guid ~= guid)
+						or (not soloFight.guid and (creditedKills[guid] or lootedCorpses[guid])) then
+						soloFight = nil;
+					else
+						soloFight.guid = guid;
+					end
+				end
 				if not IsSecret(guid) and type(guid) == "string" then
 					local creatureID = Resolvers.GetCreatureIDFromGUID(guid);
 					if creatureID and creatureID ~= 0 then
 						local unit = UnitTokenFromGUID and UnitTokenFromGUID(guid);
 						local seen = not IsSecret(unit) and unit and UnitExists(unit);
-						local alive = seen and not UnitIsDead(unit);
-						local denied = seen and UnitIsTapDenied(unit);
-						if seen and not IsSecret(denied) then
-							tapDeniedUnits[guid] = denied and GetTime() or nil;
+						local dead = seen and UnitIsDead(unit);
+						if seen then
+							if soloFight and soloFight.name then
+								local name = UnitName(unit);
+								local trivial = UnitIsTrivial and UnitIsTrivial(unit);
+								if not IsSecret(name) and name and name ~= soloFight.name then
+									soloFight = nil;
+								elseif not IsSecret(trivial) and trivial == true then
+									-- A hidden elite may grant XP even when the flag says it is trivial.
+									if soloFight.bossName or not IsSecret(name) or not IsSecret(UnitGUID(unit)) then
+										soloFight = nil;
+									else
+										soloFight.trivial = true;
+									end
+								end
+							end
+							if not CheckTap(unit, guid) or IsSecret(dead) or not dead then soloFight = nil; end
 						end
 						-- Pick-pocket victims are alive; a corpse looted once never credits from loot again.
-						if not alive and (seen or gathering ~= "pocket") then
-							if creditable and not IsSecret(denied) and not tapDeniedUnits[guid] and not creditedKills[guid] and not lootedCorpses[guid] then
+						if gathering == true or (not IsSecret(dead) and (dead or (not seen and gathering ~= "pocket"))) then
+							if creditable and not tapDeniedUnits[guid] and not creditedKills[guid] and not lootedCorpses[guid] then
 								recorded = CreditCreatureKill(guid, creatureID, nil, true) or recorded;
 							end
 							lootedCorpses[guid] = GetTime();
@@ -494,9 +710,9 @@ end
 local function BuildMessagePatterns(globalNames)
 	local patterns = {};
 	for _, globalName in ipairs(globalNames) do
-		local pattern = Resolvers.BuildChatFormatPattern(_G[globalName]);
+		local pattern, roles = Resolvers.BuildChatFormatPattern(_G[globalName], { [1] = "victim", [2] = "amount" });
 		if pattern then
-			patterns[#patterns + 1] = pattern;
+			patterns[#patterns + 1] = { pattern = pattern, roles = roles };
 		end
 	end
 	return patterns;
@@ -528,13 +744,13 @@ local HONOR_GAIN_GLOBALS = {
 };
 
 local function MatchVictimName(message, patterns)
-	if type(message) ~= "string" then
+	if IsSecret(message) or type(message) ~= "string" then
 		return nil;
 	end
-	for _, pattern in ipairs(patterns) do
-		local name = string.match(message, pattern);
-		if name and name ~= "" then
-			return name;
+	for _, entry in ipairs(patterns) do
+		local match = Resolvers.ReadPatternCaptures(entry.roles, string.match(message, entry.pattern));
+		if match.victim and match.victim ~= "" then
+			return match.victim, tonumber(match.amount);
 		end
 	end
 	return nil;
@@ -558,7 +774,7 @@ local function GetDataCreatureIDByName()
 	return dataCreatureIDByName;
 end
 
-local function CreditConfirmedKill(creatureID)
+local function CreditConfirmedKill(creatureID, xpAt)
 	local now = GetTime();
 	local confirmedGUID, confirmedAt;
 	for guid, pending in pairs(pendingDeadUnits) do
@@ -566,25 +782,45 @@ local function CreditConfirmedKill(creatureID)
 			confirmedGUID, confirmedAt = guid, pending.at;
 		end
 	end
-	if confirmedGUID then
-		return CreditCreatureKill(confirmedGUID, creatureID);
+	-- The corpse or unit may have counted before its positive XP line arrived.
+	if xpAt and not confirmedGUID then
+		for index, check in ipairs(recentXPChecks) do
+			if not check.lootAt and check.id == creatureID and now - check.at < NAME_KILL_WINDOW then
+				table.remove(recentXPChecks, index);
+				if not check.eligible and Resolvers.IncrementCriteriaProgress(XP_KILL_CRITERION, 1) then
+					ScheduleRefresh(Resolvers.MarkCriteriaRefreshType(nil, CRITERIA_TYPE.KILL_ANY_NPC), "forever-kill-xp");
+					return true;
+				end
+				return false;
+			end
+		end
 	end
-	return CreditCreatureKill(nil, creatureID, BLIND_XP_LINE);
+	local credited = CreditCreatureKill(confirmedGUID, creatureID, BLIND_XP_LINE, nil, xpAt);
+	if not credited and xpAt then
+		-- An extra XP line alone may be a duplicate. Only a distinct looted corpse can claim it.
+		table.insert(recentXPChecks, { at = now, id = creatureID, lootAt = xpAt });
+	end
+	return credited;
 end
 
 local function RecordXPGainKill(message)
 	xpGainPatterns = xpGainPatterns or BuildMessagePatterns(XP_GAIN_GLOBALS);
-	local name = MatchVictimName(message, xpGainPatterns);
-	if not name then
-		return false;
+	local name, amount = MatchVictimName(message, xpGainPatterns);
+	local creatureID = name and (creatureIDByName[name] or GetDataCreatureIDByName()[name]);
+	if not creatureID and name and amount and amount > 0 then
+		UnassignedXP(name, amount);
+	else
+		soloFight = nil;
 	end
-	local creatureID = creatureIDByName[name] or GetDataCreatureIDByName()[name];
-	if not creatureID then
-		return false;
+	if not creatureID then return false; end
+	local xpAt = amount and amount > 0 and GetTime();
+	local function confirm()
+		if not pendingXP[confirm] then return; end
+		pendingXP[confirm] = nil;
+		pcall(CreditConfirmedKill, creatureID, xpAt);
 	end
-	C_Timer.After(1, function()
-		pcall(CreditConfirmedKill, creatureID);
-	end);
+	pendingXP[confirm] = xpAt and creatureID or true;
+	C_Timer.After(1, confirm);
 	return true;
 end
 
@@ -690,57 +926,43 @@ Achievements.RecordPlayerAuraCriteria = function(unit)
 	return handled or refreshTypes ~= nil;
 end;
 
-local function NormalizeEnvironmentalType(environmentalType)
-	if type(environmentalType) ~= "string" or environmentalType == "" then
-		return nil;
-	end
-	return string.upper(string.sub(environmentalType, 1, 1)) .. string.lower(string.sub(environmentalType, 2));
-end
-
-local function ApplyDeathRecap()
+local lastRecapTimestamp;
+local function ApplyDeathRecap(deathTime)
 	if not C_DeathRecap or not C_DeathRecap.HasRecapEvents or not C_DeathRecap.GetRecapEvents then
 		return false;
 	end
 	local ok, hasEvents = pcall(C_DeathRecap.HasRecapEvents);
-	if not ok or hasEvents ~= true then
-		return false;
-	end
+	if not ok or IsSecret(hasEvents) or hasEvents ~= true then return false; end
 	local okEvents, events = pcall(C_DeathRecap.GetRecapEvents);
-	if not okEvents or type(events) ~= "table" or type(events[1]) ~= "table" then
-		return false;
-	end
+	if not okEvents or IsSecret(events) or type(events) ~= "table" then return false; end
 	local killingBlow = events[1];
+	if IsSecret(killingBlow) or type(killingBlow) ~= "table" then return false; end
 	local timestamp = killingBlow.timestamp;
-	if IsSecret(timestamp) or type(timestamp) ~= "number" or math.abs(GetServerTime() - timestamp) > RECAP_MAX_AGE then
+	if IsSecret(timestamp) or type(timestamp) ~= "number" or timestamp == lastRecapTimestamp
+		or math.abs(deathTime - timestamp) > RECAP_MAX_AGE then
 		return false;
 	end
 
 	local eventName = killingBlow.event;
-	local sourceGUID = killingBlow.sourceGUID;
-	if IsSecret(eventName) then
-		eventName = nil;
-	end
-	if IsSecret(sourceGUID) then
-		sourceGUID = nil;
-	end
+	if IsSecret(eventName) then return false; end
 	if eventName == "ENVIRONMENTAL_DAMAGE" then
-		local environmentalType = killingBlow.environmentalType;
-		if not IsSecret(environmentalType) then
-			Resolvers.RecordEnvironmentalDamage(NormalizeEnvironmentalType(environmentalType));
-		end
-	elseif type(sourceGUID) == "string" then
-		if Resolvers.GetCreatureIDFromGUID(sourceGUID) then
-			Resolvers.RecordRecentPlayerDamageSource(sourceGUID, nil);
-		elseif string.find(sourceGUID, "^Player%-") then
+		if not Resolvers.RecordEnvironmentalDamage(killingBlow.environmentalType) then return false; end
+	else
+		local sourceGUID = killingBlow.sourceGUID;
+		if IsSecret(sourceGUID) or type(sourceGUID) ~= "string" then return false; end
+		if string.find(sourceGUID, "^Player%-") then
 			Private.state = Private.state or {};
 			Private.state.lastPlayerDamagePlayer = {
 				at = Resolvers.GetNow(),
 				sourceGUID = sourceGUID,
-				destGUID = UnitGUID("player"),
+				destGUID = Readable(UnitGUID("player")) or nil,
 				sourceIsEnemy = true,
 			};
+		elseif not Resolvers.RecordRecentPlayerDamageSource(sourceGUID, nil) then
+			return false;
 		end
 	end
+	lastRecapTimestamp = timestamp;
 	return true;
 end
 
@@ -749,16 +971,20 @@ Achievements.RecordPlayerDeath = function()
 	if pendingDeath then
 		return false;
 	end
-	pendingDeath = true;
+	local instanceInfo = { GetInstanceInfo() };
+	local deathTime = GetServerTime();
 	local attempt = 0;
-	local function finish()
-		pendingDeath = false;
-		return baseRecordPlayerDeath();
+	local function finish(checkRecap)
+		pendingDeath = nil;
+		if checkRecap then ApplyDeathRecap(deathTime); end
+		return baseRecordPlayerDeath(instanceInfo);
 	end
+	pendingDeath = finish;
 	local function try()
+		if pendingDeath ~= finish then return; end
 		attempt = attempt + 1;
-		local ok, applied = pcall(ApplyDeathRecap);
-		if (ok and applied) or attempt >= RECAP_ATTEMPTS or not UnitIsDeadOrGhost("player") then
+		local dead = UnitIsDeadOrGhost("player");
+		if ApplyDeathRecap(deathTime) or attempt >= RECAP_ATTEMPTS or (not IsSecret(dead) and dead == false) then
 			finish();
 		else
 			C_Timer.After(RECAP_RETRY_DELAY, try);
@@ -884,8 +1110,16 @@ RegisterEventSafe("LOOT_READY");
 RegisterEventSafe("LOOT_OPENED");
 RegisterEventSafe("LOOT_CLOSED");
 RegisterEventSafe("CHAT_MSG_COMBAT_XP_GAIN");
+RegisterEventSafe("PLAYER_XP_UPDATE");
 RegisterEventSafe("CHAT_MSG_COMBAT_HONOR_GAIN");
 RegisterEventSafe("PLAYER_REGEN_ENABLED");
+RegisterEventSafe("PLAYER_REGEN_DISABLED");
+local resetFight = {
+	PLAYER_ENTERING_WORLD = true, PLAYER_DEAD = true, GROUP_ROSTER_UPDATE = true, PLAYER_LEVEL_UP = true,
+	QUEST_TURNED_IN = true, QUEST_COMPLETE = true,
+	ZONE_CHANGED = true, ZONE_CHANGED_NEW_AREA = true, ZONE_CHANGED_INDOORS = true,
+};
+for event in pairs(resetFight) do RegisterEventSafe(event); end
 RegisterEventSafe("DAMAGE_METER_COMBAT_SESSION_UPDATED");
 RegisterEventSafe("DAMAGE_METER_RESET");
 RegisterEventSafe("ADDON_LOADED");
@@ -924,23 +1158,33 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5,
 	elseif event == "UNIT_COMBAT" then
 		pcall(RecordPlayerCombatText, arg1, arg2, arg4);
 	elseif event == "ENCOUNTER_END" then
-		pcall(RecordEncounterUnits, arg1, arg5, arg6);
+		pcall(RecordEncounterUnits, arg2, arg5, arg6);
 	elseif event == "LOOT_READY" or event == "LOOT_OPENED" then
-		pcall(RecordLootSources);
+		if not pcall(RecordLootSources, event) then soloFight = nil; end
 	elseif event == "LOOT_CLOSED" then
 		gatherLootWindow = false;
+		pcall(ConfirmSoloLoot);
 	elseif event == "UNIT_SPELLCAST_SENT" then
 		NoteGatherCast(arg1, arg3, arg4, false);
 	elseif event == "UNIT_SPELLCAST_START" then
 		NoteGatherCast(arg1, arg2, arg3, false);
 	elseif event == "UNIT_SPELLCAST_FAILED" or event == "UNIT_SPELLCAST_FAILED_QUIET" or event == "UNIT_SPELLCAST_INTERRUPTED" then
 		EndGatherCast(arg2);
+	elseif event == "PLAYER_XP_UPDATE" then
+		ObserveSoloXP();
 	elseif event == "CHAT_MSG_COMBAT_XP_GAIN" then
 		pcall(RecordXPGainKill, arg1);
 	elseif event == "CHAT_MSG_COMBAT_HONOR_GAIN" then
 		pcall(RecordHonorGainKill, arg1);
+	elseif event == "PLAYER_REGEN_DISABLED" then
+		pcall(BeginSoloFight);
+	elseif resetFight[event] then
+		soloFight = nil;
+		-- An outdoor creature and a dungeon creature can share a name.
+		if event == "PLAYER_ENTERING_WORLD" then creatureIDByName = {}; end
 	elseif event == "PLAYER_REGEN_ENABLED" then
 		lastCombatEndedAt = GetTime();
+		if soloFight then soloFight.ended = lastCombatEndedAt; end
 		C_Timer.After(1, FlushPendingMeterSessions);
 	elseif event == "DAMAGE_METER_COMBAT_SESSION_UPDATED" then
 		pcall(HandleMeterSessionUpdate, arg1, arg2);
@@ -952,7 +1196,10 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5,
 			pcall(RestoreKillCredit);
 		end
 	elseif event == "PLAYER_LOGOUT" then
+		soloFight = nil;
+		for confirm in pairs(pendingXP) do confirm(); end
 		pcall(SaveKillCredit);
+		if pendingDeath then pendingDeath(true); end
 	end
 end);
 

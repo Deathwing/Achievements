@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.2.5](https://github.com/Deathwing/Achievements/releases/tag/v1.2.5) (2026-12-28)
+
+- Use /ach changelog for release notes and /ach versions to check which data is active.
+- Release notes and reminders appear one at a time while you rest out of combat.
+- Daily quest totals and streaks in The Burning Crusade now follow the server reset.
+- On WoW Forever, lost taps no longer count as kills. Looting a solo dungeon kill can confirm XP credit.
+- Dungeon deaths on WoW Forever still count if you release or reload right away.
+- Added support for WoW Forever 1.60.2.
+
 ## 1.2.4 - 2026-12-09
 
 - Far less lag from looting, kills, reputation changes, quest turn-ins and other busy moments.

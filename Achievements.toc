@@ -1,9 +1,9 @@
-## Interface: 20506, 11509, 16001
+## Interface: 20506, 11509, 16001, 16002
 ## Title: Achievements
 ## Notes: Blizzard Achievement UI compatibility layer for Classic Era, The Burning Crusade and World of Warcraft: Forever.
 ## IconTexture: Interface\AddOns\Achievements\Media\logo.png
 ## Author: Deathwing
-## Version: 1.2.4
+## Version: 1.2.5
 ## X-Website: https://github.com/Deathwing/Achievements
 ## X-Repository: https://github.com/Deathwing/Achievements
 ## X-Curse-Project-ID: 1644657
@@ -50,6 +50,7 @@ AchievementsChatLinks.lua
 AchievementsGuildBroadcast.lua
 AchievementsTitles.lua
 AchievementsUpdate.lua
+AchievementsChangelog.lua
 AchievementsNetwork.lua
 AchievementsCompare.lua
 AchievementsFetcher.lua

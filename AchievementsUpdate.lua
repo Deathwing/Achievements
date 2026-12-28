@@ -17,9 +17,10 @@ local warnedVersions = {};
 local sourceFrame;
 local pendingVersion;
 local retryScheduled;
+local GetAddOnMetadataCompat = C_AddOns and C_AddOns.GetAddOnMetadata or GetAddOnMetadata;
 
 local function GetVersion()
-	local ok, version = pcall(C_AddOns.GetAddOnMetadata, "Achievements", "Version");
+	local ok, version = pcall(GetAddOnMetadataCompat, "Achievements", "Version");
 	return ok and version and tostring(version) or "unknown";
 end
 
@@ -135,6 +136,23 @@ function Update.Show(newVersion)
 	sourceFrame:Raise();
 end
 
+function Update.IsShown()
+	return sourceFrame ~= nil and sourceFrame:IsShown();
+end
+
+-- Share visibility only. Each addon keeps its own retry timer and manual commands.
+_G.DeathwingStudiosNotices = _G.DeathwingStudiosNotices or {};
+_G.DeathwingStudiosNotices.Achievements = function()
+	return Update.IsShown() or Achievements.Changelog and Achievements.Changelog.IsShown();
+end
+
+function Update.IsAnyNoticeShown()
+	for _, shown in pairs(_G.DeathwingStudiosNotices) do
+		if shown() then return true; end
+	end
+	return false;
+end
+
 local TryShowPendingUpdate;
 
 local function ScheduleRetry(delay)
@@ -161,12 +179,10 @@ TryShowPendingUpdate = function()
 	end
 	-- Only surface the update popup in rested areas (inns/cities). Popping it up
 	-- mid-world is too intrusive, so defer and retry until the player is resting.
-	if not IsResting() then
+	if not IsResting() or Update.IsAnyNoticeShown() then
 		ScheduleRetry(5);
 		return;
 	end
-	-- Parity with Deathlog/MRP: they also defer while their changelog popup
-	-- is open. Achievements has no changelog popup, so only combat/resting defer.
 	local version = pendingVersion;
 	pendingVersion = nil;
 	AchievementsDB.lastUpdatePopupVersion = version;
@@ -214,7 +230,7 @@ local function FormatTocVersion(version)
 end
 
 local function GetMetadata(name, field)
-	local ok, value = pcall(C_AddOns.GetAddOnMetadata, name, field);
+	local ok, value = pcall(GetAddOnMetadataCompat, name, field);
 	return ok and value or nil;
 end
 
@@ -227,29 +243,54 @@ function Update.PrintVersions()
 	Print("  Achievements: |cffffffff" .. mainVersion .. "|r");
 
 	local isLoaded = C_AddOns and C_AddOns.IsAddOnLoaded or IsAddOnLoaded;
-	local embeds = ", " .. (GetMetadata("Achievements", "X-Embeds") or "") .. ",";
+	local getInfo = C_AddOns and C_AddOns.GetAddOnInfo or GetAddOnInfo;
+	local embeds = {};
+	for name in (GetMetadata("Achievements", "X-Embeds") or ""):gmatch("[^,%s]+") do
+		embeds[name] = true;
+	end
 	local function PrintCompanion(label, name, lib)
 		local version = GetMetadata(name, "Version");
 		local runtimeVersion = lib and lib.VERSION;
-		local standaloneLoaded = version and isLoaded and isLoaded(name);
-		local embedded = embeds:find(", " .. name .. ",", 1, true) ~= nil;
+		local standaloneLoaded = isLoaded and isLoaded(name);
+		local installed, reason;
+		if getInfo then
+			local addon, _, _, _, why = getInfo(name);
+			installed, reason = addon, why;
+		end
+		local embedded = embeds[name];
+		local status;
 		if runtimeVersion ~= nil then
 			local tocVersion = (tostring(version or ""):gsub("^v", ""));
-			local standaloneActive = standaloneLoaded and (tostring(runtimeVersion) == tocVersion or FormatVersion(runtimeVersion) == tocVersion or tostring(lib.version) == tocVersion);
-			local note = "";
-			if standaloneLoaded and not standaloneActive then
-				note = " |cff999999(" .. (embedded and "embedded in Achievements" or "another addon's copy") .. "; standalone " .. FormatTocVersion(version) .. " superseded)|r";
-			elseif standaloneLoaded then
-				note = " |cff999999(standalone)|r";
-			elseif embedded then
-				note = " |cff999999(embedded in Achievements)|r";
+			local same = standaloneLoaded and (tostring(runtimeVersion) == tocVersion or FormatVersion(runtimeVersion) == tocVersion or tostring(lib.version) == tocVersion);
+			local origin = lib.origin;
+			local standalone = origin == name;
+			if standalone then
+				status = "standalone";
+			elseif origin == "Achievements" then
+				status = embedded and "embedded in Achievements" or "development copy";
+			elseif origin then
+				status = "embedded in " .. origin;
+			else
+				status = "source unknown";
 			end
-			Print("  " .. label .. ": |cffffffff" .. FormatVersion(runtimeVersion) .. "|r" .. note);
+			if not standalone and version and (origin or not same) then
+				local state = standaloneLoaded and "superseded" or reason == "DISABLED" and "disabled" or "not loaded";
+				status = status .. "; standalone " .. FormatTocVersion(version) .. " " .. state;
+			end
 		elseif standaloneLoaded then
-			Print("  " .. label .. ": |cffffffff" .. FormatTocVersion(version) .. "|r |cff999999(standalone)|r");
-		elseif version then
-			Print("  " .. label .. ": |cffffffff" .. FormatTocVersion(version) .. "|r |cff999999(installed, disabled)|r");
+			status = "loaded, data unavailable";
+		elseif reason == "DISABLED" then
+			status = "installed, disabled";
+		elseif reason == "DEMAND_LOADED" then
+			status = "loads when needed";
+		elseif installed or version or embedded then
+			status = "installed, not loaded";
+		else
+			Print("  " .. label .. ": not installed");
+			return;
 		end
+		local shown = runtimeVersion and FormatVersion(runtimeVersion) or version and FormatTocVersion(version) or "unknown";
+		Print("  " .. label .. ": |cffffffff" .. shown .. "|r |cff999999(" .. status .. ")|r");
 	end
 
 	PrintCompanion("AchievementsData", "AchievementsData", rawget(_G, "AchievementsData"));
@@ -328,6 +369,9 @@ SlashCmdList["ACHIEVEMENTS"] = function(msg)
 	elseif command == "version" or command == "versions" then
 		Update.PrintVersions();
 		return;
+	elseif command == "changelog" then
+		Achievements.Changelog.Show();
+		return;
 	elseif command == "locale" then
 		HandleDisplayLocaleCommand(argument);
 		return;
@@ -341,6 +385,9 @@ eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED");
 eventFrame:SetScript("OnEvent", function(_, event)
 	if event == "PLAYER_LOGIN" then
 		PrintDroppedDisplayLocaleWarning();
+		if Achievements.Changelog then
+			Achievements.Changelog.CheckOnLogin();
+		end
 		local detectedVersion = AchievementsDB.newestDetectedUpdateVersion;
 		if detectedVersion and CompareVersions(detectedVersion, GetVersion()) > 0 then
 			ScheduleUpdatePopup(detectedVersion);

@@ -729,7 +729,8 @@ function Resolvers.BuildPlayerAuraSnapshot(unit)
 			if not nameSecret and type(name) == "string" and name ~= "" then
 				snapshot.names[name] = true;
 			end
-			if Private.IsSecret(auraSpellID) then
+			-- A full scan can miss a tracked buff beyond the last visible slot.
+			if Private.IsSecret(auraSpellID) or auraIndex == 40 then
 				snapshot.incomplete = true;
 			end
 			auraSpellID = not Private.IsSecret(auraSpellID) and tonumber(auraSpellID) or 0;
@@ -2207,17 +2208,23 @@ local function ResolveTotalQuestsCompleted(context)
 	return BuildResult(completedCount >= requiredQuantity, completedCount, requiredQuantity, nil, "quests-completed");
 end
 
+local function DailyQuestCount()
+	if not GetDailyQuestsCompleted then return nil; end
+	local count = GetDailyQuestsCompleted();
+	if Private.IsSecret(count) or type(count) ~= "number" then return nil; end
+	return count;
+end
+
 local function ResolveDailyQuestsCompleted(context)
 	local criteria = context.criteria;
 	local requiredQuantity = context.requiredQuantity or GetRequiredQuantity(context.criteriaTree);
 	if Resolvers.UsesPerCriteriaProgress(criteria) then
 		return ResolveSavedProgress(context);
 	end
-	if not GetDailyQuestsCompleted then
-		return ResolveSavedProgress(context);
-	end
-
-	local completedCount = GetDailyQuestsCompleted() or 0;
+	-- Turn-ins accumulate under asset zero. Today's count can overlap that total.
+	local saved = Resolvers.GetSavedCriteriaAssetProgress(criteria)[CRITERIA_TYPE.DAILY_QUESTS_COMPLETED];
+	local total = saved and saved[0] and saved[0].quantity or 0;
+	local completedCount = math.max(total, DailyQuestCount() or 0);
 	return BuildResult(completedCount >= requiredQuantity, completedCount, requiredQuantity, nil, "daily-quests-completed");
 end
 
@@ -3667,19 +3674,21 @@ end
 
 -- Wago/Blizzard environmental damage subtype -> Criteria asset mapping for type 26.
 local ENVIRONMENTAL_TYPE_TO_ASSET = {
-	Drowning = 0,
-	Falling = 1,
-	Fatigue = 2,
-	Fire = 3,
-	Lava = 4,
-	Slime = 5,
+	FATIGUE = 0,
+	DROWNING = 1,
+	FALLING = 2,
+	LAVA = 3,
+	SLIME = 4,
+	FIRE = 5,
 };
 local lastEnvironmentalDamageType = nil;
 local lastEnvironmentalDamageAt = 0;
 local ENVIRONMENTAL_DAMAGE_DEATH_WINDOW = 5; -- seconds
 
 function Resolvers.RecordEnvironmentalDamage(environmentalType)
-	if type(environmentalType) ~= "string" or not ENVIRONMENTAL_TYPE_TO_ASSET[environmentalType] then
+	if Private.IsSecret(environmentalType) or type(environmentalType) ~= "string" then return false; end
+	environmentalType = string.upper(environmentalType);
+	if not ENVIRONMENTAL_TYPE_TO_ASSET[environmentalType] then
 		return false;
 	end
 	lastEnvironmentalDamageType = environmentalType;
@@ -3742,7 +3751,7 @@ function Resolvers.RecordSurvivedFallDamage(damageAmount)
 	return true;
 end
 
-local function RecordPlayerDeath()
+local function RecordPlayerDeath(instanceInfo)
 	local characterName = GetProgressCharacterName();
 	Private.state = Private.state or {};
 	local recentPlayerDamage = Private.state.lastPlayerDamagePlayer;
@@ -3793,9 +3802,10 @@ local function RecordPlayerDeath()
 		lastEnvironmentalDamageAt = 0;
 	end
 
-	local _, instanceType, _, _, maxPlayers, _, _, instanceMapID = GetInstanceInfo();
-	instanceMapID = tonumber(instanceMapID);
-	maxPlayers = tonumber(maxPlayers);
+	instanceInfo = instanceInfo or { GetInstanceInfo() };
+	local instanceType = not Private.IsSecret(instanceInfo[2]) and instanceInfo[2] or nil;
+	local maxPlayers = not Private.IsSecret(instanceInfo[5]) and tonumber(instanceInfo[5]) or nil;
+	local instanceMapID = not Private.IsSecret(instanceInfo[8]) and tonumber(instanceInfo[8]) or nil;
 
 	if instanceMapID and instanceMapID ~= 0 then
 		Resolvers.IncrementCriteriaAssetProgress(CRITERIA_TYPE.DIE_ON_MAP, instanceMapID, 1, nil, characterName);
@@ -3967,6 +3977,7 @@ do
 
 	-- Saved as well, so a reload during the duel keeps the opponent.
 	local function NoteDuelOpponent(name)
+		duelState.pending, duelState.finished, duelState.creditedAt = nil, nil, nil;
 		duelState.opponent, duelState.opponentAt = NormalizeDuelName(name), GetTime();
 		AchievementsCharacterDB.duelOpponent = duelState.opponent and { name = duelState.opponent, at = GetServerTime() } or nil;
 	end
@@ -4019,7 +4030,7 @@ do
 		local now = GetTime();
 		local opponent = duelState.opponent and now - duelState.opponentAt <= DUEL_OPPONENT_WINDOW and duelState.opponent or nil;
 		local pending, creditedAt = duelState.pending, duelState.creditedAt;
-		duelState.opponent, duelState.pending, duelState.creditedAt = nil, nil, nil;
+		duelState.opponent, duelState.pending = nil, nil;
 		if creditedAt and now - creditedAt <= DUEL_RESULT_WINDOW then
 			return false;
 		end
@@ -4032,6 +4043,10 @@ do
 
 	function Resolvers.RecordDuelOutcomeFromSystemMessage(message)
 		if Private.IsSecret(message) or type(message) ~= "string" or message == "" then
+			return false;
+		end
+		-- A full-name result can arrive on both sides of DUEL_FINISHED.
+		if duelState.creditedAt and GetTime() - duelState.creditedAt <= DUEL_RESULT_WINDOW then
 			return false;
 		end
 		RestoreDuelOpponent();
@@ -4475,6 +4490,7 @@ function Resolvers.RecordArenaWin()
 end
 
 function Resolvers.RecordQuestAccepted(questID)
+	if Private.IsSecret(questID) then return false; end
 	questID = tonumber(questID);
 	if not questID or questID == 0 then
 		return false;
@@ -4487,14 +4503,62 @@ function Resolvers.RecordQuestAccepted(questID)
 	return recorded;
 end
 
+local function NextDailyReset(now)
+	local seconds = C_DateAndTime and C_DateAndTime.GetSecondsUntilDailyReset and C_DateAndTime.GetSecondsUntilDailyReset();
+	return not Private.IsSecret(seconds) and type(seconds) == "number" and seconds > 0 and now + seconds or nil;
+end
+
+local function ExpireMissedDailyStreak()
+	local db = AchievementsCharacterDB;
+	local seen = db.dailyQuestTurnIns;
+	if not db.dailyQuestStreakLastDay or type(seen) ~= "table" then return false; end
+	local previous = seen.resetAt or (type(seen.startedAt) == "number" and seen.startedAt + 86400);
+	local now = GetServerTime();
+	if type(previous) ~= "number" or now < previous then return false; end
+	-- One reset opens the next day. Two resets mean a missed day, including across clock changes.
+	local upcoming = NextDailyReset(now);
+	if (upcoming and upcoming - previous < 36 * 3600) or (not upcoming and now - previous < 25 * 3600) then return false; end
+
+	db.dailyQuestStreakLastDay = nil;
+	local changed = false;
+	for _, criteria in ipairs(Resolvers.GetRecordableCriteriaByFailEvent(CRITERIA_FAIL_EVENT.DAILY_QUEST_STREAK_EXPIRED)) do
+		if not IsAchievementSavedComplete(data.achievementByCriteria[criteria.id]) then
+			changed = Resolvers.ResetCriteriaProgress(criteria.id) or changed;
+		end
+	end
+	return changed;
+end
+
+local function NewDailyTurnIn(questID)
+	local db = AchievementsCharacterDB;
+	local now = GetServerTime();
+	local seen = db.dailyQuestTurnIns;
+	if type(seen) ~= "table" or type(seen.resetAt) ~= "number" or now >= seen.resetAt then
+		ExpireMissedDailyStreak();
+		local resetAt = NextDailyReset(now);
+		-- A temporarily missing reset timer must not disable deduplication through a reload.
+		if type(seen) ~= "table" or seen.resetAt or type(seen.startedAt) ~= "number" or (resetAt or now) - seen.startedAt > 86400 then
+			seen = { startedAt = now };
+			db.dailyQuestTurnIns = seen;
+		end
+		seen.resetAt = resetAt;
+	end
+	if seen[questID] then return false; end
+	seen[questID] = true;
+	return true;
+end
+
 function Resolvers.RecordQuestTurnedIn(questID, moneyReward)
+	if Private.IsSecret(questID) then return false; end
 	questID = tonumber(questID);
 	if not questID or questID == 0 then
 		return false;
 	end
 
+	local quest = data.quests[questID];
+	if quest and quest.daily == true and not NewDailyTurnIn(questID) then return false; end
 	local recorded = false;
-	moneyReward = tonumber(moneyReward) or 0;
+	moneyReward = not Private.IsSecret(moneyReward) and tonumber(moneyReward) or 0;
 	local questContext = {
 		questID = questID,
 		moneyReward = moneyReward,
@@ -4508,14 +4572,18 @@ function Resolvers.RecordQuestTurnedIn(questID, moneyReward)
 		recorded = Resolvers.RecordMoneyCriteria(CRITERIA_TYPE.MONEY_EARNED_FROM_QUESTING, moneyReward, "quest-money-" .. tostring(questID)) or recorded;
 	end
 
-	local quest = data.quests[questID];
 	if not quest or quest.daily ~= true then
 		return recorded;
 	end
 
 	recorded = Resolvers.RecordCriteriaStart(CRITERIA_START_EVENT.COMPLETE_DAILY_QUEST, questID) or recorded;
 	AchievementsCharacterDB = AchievementsCharacterDB or {};
-	local today = date("%Y-%m-%d");
+	local period = AchievementsCharacterDB.dailyQuestTurnIns;
+	local today = period.startedAt or period.resetAt;
+	-- Upgrade the old local-date marker without giving a second streak credit.
+	if type(AchievementsCharacterDB.dailyQuestStreakLastDay) == "string" and AchievementsCharacterDB.dailyQuestStreakLastDay == date("%Y-%m-%d") then
+		AchievementsCharacterDB.dailyQuestStreakLastDay = today;
+	end
 	recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.DAILY_QUESTS_COMPLETED, 0, 1, questContext, "daily-quest-" .. tostring(questID) .. ":" .. today) or recorded;
 	if AchievementsCharacterDB.dailyQuestStreakLastDay ~= today then
 		AchievementsCharacterDB.dailyQuestStreakLastDay = today;
@@ -4528,22 +4596,23 @@ function Resolvers.RecordQuestTurnedIn(questID, moneyReward)
 end
 
 function Resolvers.RecordDailyQuestResetCheck()
-	if not GetDailyQuestsCompleted then
-		return false;
-	end
-
-	local currentCount = tonumber(GetDailyQuestsCompleted()) or 0;
 	AchievementsCharacterDB = AchievementsCharacterDB or {};
+	local expired = ExpireMissedDailyStreak();
+	local currentCount = DailyQuestCount();
+	if not currentCount then return expired; end
 	AchievementsCharacterDB.dailyQuestsCompletedLastSeen = AchievementsCharacterDB.dailyQuestsCompletedLastSeen or currentCount;
 	local previousCount = AchievementsCharacterDB.dailyQuestsCompletedLastSeen or 0;
 	AchievementsCharacterDB.dailyQuestsCompletedLastSeen = currentCount;
 
 	if previousCount > 0 and currentCount == 0 then
-		return Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.DAILY_QUESTS_CLEARED, 0)
-			or Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.DAILY_QUEST_STREAK_EXPIRED, 0);
+		local seen = AchievementsCharacterDB.dailyQuestTurnIns;
+		-- Keep the observed reset so we can detect a later missed day even after a reload.
+		if type(seen) == "table" and not seen.resetAt then seen.resetAt = GetServerTime(); end
+		local raised = Resolvers.SetCriteriaAssetProgressMax(CRITERIA_TYPE.DAILY_QUESTS_COMPLETED, 0, previousCount);
+		return Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.DAILY_QUESTS_CLEARED, 0) or raised or expired;
 	end
 
-	return false;
+	return expired;
 end
 
 -- Player auras as of the last UNIT_AURA; the bootstrap drops it on every player UNIT_AURA.
@@ -6608,6 +6677,15 @@ function Resolvers.GetCreatureTypeIDFromName(name)
 	return lookup[name] or lookup[Resolvers.LocaleLower(name)];
 end
 
+function Resolvers.GetUnitCreatureType(unit)
+	local name, id = UnitCreatureType(unit);
+	if Private.IsSecret(name) then name = nil; end
+	if Private.IsSecret(id) or type(id) ~= "number" or id <= 0 then
+		id = name and Resolvers.GetCreatureTypeIDFromName(name) or nil;
+	end
+	return name, id;
+end
+
 local GetTargetRaceID;
 
 local UNIT_TOKEN_CANDIDATES = {
@@ -6659,7 +6737,8 @@ function Resolvers.CacheTargetFacts(guid, unit, flags, creatureID)
 		facts.isEnemy = HasFlag(flags, COMBATLOG_OBJECT_REACTION_HOSTILE);
 	end
 
-	if unit and UnitExists(unit) then
+	local unitGUID = unit and UnitExists(unit) and UnitGUID(unit);
+	if not Private.IsSecret(unitGUID) and unitGUID == guid then
 		facts.unit = unit;
 		facts.isPlayer = UnitIsPlayer(unit) == true;
 		facts.raceID = GetTargetRaceID(unit) or facts.raceID;
@@ -6669,18 +6748,21 @@ function Resolvers.CacheTargetFacts(guid, unit, flags, creatureID)
 			facts.sex = sex or facts.sex;
 		end
 		local level = UnitLevel(unit);
-		if level and level > 0 then
+		if not Private.IsSecret(level) and level and level > 0 then
 			facts.level = level;
+		end
+		if creatureID and not facts.isPlayer and UnitIsTrivial and facts.isTrivial == nil then
+			local trivial = UnitIsTrivial(unit);
+			if not Private.IsSecret(trivial) and type(trivial) == "boolean" then
+				facts.isTrivial = trivial;
+			end
 		end
 		if API.UnitIsMounted then
 			facts.isMounted = API.UnitIsMounted(unit) == true;
 		end
-		local creatureTypeName = UnitCreatureType(unit);
-		if Private.IsSecret(creatureTypeName) then
-			creatureTypeName = nil;
-		end
+		local creatureTypeName, creatureTypeID = Resolvers.GetUnitCreatureType(unit);
 		facts.creatureTypeName = creatureTypeName or facts.creatureTypeName;
-		facts.creatureTypeID = creatureTypeName and Resolvers.GetCreatureTypeIDFromName(creatureTypeName) or facts.creatureTypeID;
+		facts.creatureTypeID = creatureTypeID or facts.creatureTypeID;
 	end
 
 	local creature = facts.creatureID and Resolvers.creatures and Resolvers.creatures[facts.creatureID] or nil;
@@ -7630,20 +7712,28 @@ MODIFIER_LEAF_DECODERS[20] = function(ctx, asset)
 	return false;
 end;
 
--- 21: TARGET_CREATURE_YIELDS_XP - approximated as level-delta gate
--- (ModifierTreeType.PlayerToTargetLevelDeltaGT, asset = max delta).
--- Used by exactly one row (ach 5299 / TBC) with asset 7. If the killed unit
--- is more than `asset` levels below the player it yields no XP/honor.
+-- 21: Prefer the client's level-dependent grey threshold over the fixed data fallback.
 MODIFIER_LEAF_DECODERS[21] = function(ctx, asset)
-	if ctx.targetLevel then
-		local plvl = UnitLevel("player") or 0;
-		return (plvl - ctx.targetLevel) > (asset or 0);
+	if ctx.killGrantedXP == true then return true; end
+	local facts = ctx.targetFacts;
+	if facts and facts.isTrivial ~= nil and not ctx.targetIsPlayer
+		and not Private.IsSecret(ctx.destGUID) and facts.guid == ctx.destGUID then
+		return not facts.isTrivial;
 	end
-	if not ctx.targetUnit then return false; end
-	local plvl = UnitLevel("player") or 0;
-	local tlvl = UnitLevel(ctx.targetUnit) or 0;
-	if tlvl <= 0 then return false; end -- unknown -> deny (safer than unlock)
-	return (plvl - tlvl) > (asset or 0);
+	local targetLevel = ctx.targetLevel;
+	if not Private.IsSecret(targetLevel) and not targetLevel and ctx.targetUnit then
+		local guid = UnitGUID(ctx.targetUnit);
+		if Private.IsSecret(guid) or not guid or Private.IsSecret(ctx.destGUID) or guid ~= ctx.destGUID then
+			return MODIFIER_UNSUPPORTED;
+		end
+		targetLevel = UnitLevel(ctx.targetUnit);
+	end
+	local playerLevel = UnitLevel("player");
+	if Private.IsSecret(targetLevel) or not targetLevel or targetLevel <= 0
+		or Private.IsSecret(playerLevel) or not playerLevel or playerLevel <= 0 then
+		return MODIFIER_UNSUPPORTED;
+	end
+	return playerLevel - targetLevel <= (asset or 0);
 end;
 
 -- 24: ARENA_TYPE / PlayerInArenaWithTeamSize. asset = team size (2/3/5).
@@ -7706,11 +7796,10 @@ MODIFIER_LEAF_DECODERS[30] = function(ctx, asset)
 		return Resolvers.creatures[ctx.creatureID].type == asset;
 	end
 	if not ctx.targetUnit or not UnitCreatureType then return false; end
-	local name = UnitCreatureType(ctx.targetUnit);
-	if Private.IsSecret(name) then return false; end
-	local id = name and Resolvers.GetCreatureTypeIDFromName(name);
-	if not id then return false; end
-	return id == asset;
+	local guid = UnitGUID(ctx.targetUnit);
+	if Private.IsSecret(guid) or not guid or Private.IsSecret(ctx.destGUID) or guid ~= ctx.destGUID then return false; end
+	local _, id = Resolvers.GetUnitCreatureType(ctx.targetUnit);
+	return id ~= nil and id == asset;
 end;
 
 -- 32: SOURCE_MAP == asset (instance map id; a nil asset is the Eastern Kingdoms, 0).
@@ -8517,6 +8606,7 @@ do
 		end
 		return level <= greyLevel;
 	end
+	Resolvers.IsGreyVictim = IsGreyVictim;
 
 	local function FindRecentPlayerDeath(killState, name, at)
 		local shortName = ShortPlayerName(name);
@@ -8769,10 +8859,8 @@ local function HandleCombatLogCriteria()
 				refreshDelay = 0.15;
 			end
 		end
-	elseif subevent == "ENVIRONMENTAL_DAMAGE" and DestIsPlayer(destGUID, destFlags) and type(environmentalType) == "string" then
-		lastEnvironmentalDamageType = environmentalType;
-		lastEnvironmentalDamageAt = GetTime();
-		if environmentalType == "Falling" then
+	elseif subevent == "ENVIRONMENTAL_DAMAGE" and DestIsPlayer(destGUID, destFlags) then
+		if Resolvers.RecordEnvironmentalDamage(environmentalType) and lastEnvironmentalDamageType == "FALLING" then
 			if Resolvers.RecordSurvivedFallDamage(damageAmount) then
 				recorded = true;
 				refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.MAX_DISTANCE_FALLEN_WITHOUT_DYING);
