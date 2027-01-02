@@ -2,19 +2,15 @@ local Achievements = _G.Achievements;
 local Changelog = {};
 Achievements.Changelog = Changelog;
 
-local VERSION = "1.2.6";
+local VERSION = "1.2.7";
 local TITLES = {
 	deDE = "Neuerungen", esES = "Novedades", esMX = "Novedades", frFR = "Nouveautés",
 	itIT = "Novità", koKR = "새로운 소식", ptBR = "Novidades", ruRU = "Что нового",
 	zhCN = "更新内容", zhTW = "更新內容",
 };
 local NOTES = {
-	"WoW Forever now fills in missing exploration progress, including Zul'Gurub.",
-	"Bag and bank scans retry hidden counts. Fast disenchants count once. Winning rolls of 100 can now earn Needy or Greedy.",
-	"Rejoining a battleground can recover missed objectives without a second win. Arena streaks use your current rating in that bracket.",
-	"In Burning Crusade, daily quest totals and streaks survive reloads and missing quest counts.",
-	"Deaths after a quick resurrection count again. Heroic boss kills now grant credit in Burning Crusade.",
-	"On WoW Forever, repeat boss kills count after a dungeon reset, even if you skipped the first loot.",
+	"On WoW Forever, the Achievements button is back in the menu bar, just before the Quest Log.",
+	"On WoW Forever, Explore Moonglade now requires your character to discover Lake Elune'ara.",
 };
 local frame, waiting;
 

@@ -1006,6 +1006,10 @@ local function GetWorldMapOverlaysByArtID()
 end
 
 local function ExploredTextureMatchesOverlay(texture, overlay)
+	-- Forever shows Lake Elune'ara before discovery. Use native exploration credit for it.
+	if Achievements.IS_FOREVER and overlay.id == 701 then
+		return false;
+	end
 	if texture.textureWidth ~= overlay.textureWidth or texture.textureHeight ~= overlay.textureHeight
 		or texture.offsetX ~= overlay.offsetX or texture.offsetY ~= overlay.offsetY then
 		return false;

@@ -323,71 +323,80 @@ local function LayoutLegacyAchievementMicroButton(button)
 	return true;
 end
 
--- Forever's action bars share the micro menu layout. Keep Blizzard's grid and button scripts secure.
+-- Leave Forever's secure grid, button scripts and layout indices to Blizzard.
 local foreverButton;
-local foreverBars = {
-	"MainActionBar", "BagsBar", "MultiBarBottomLeft", "MultiBarBottomRight", "MultiBarLeft", "MultiBarRight",
-	"MultiBar5", "MultiBar6", "MultiBar7", "StanceBar", "PetActionBar", "PossessActionBar", "OverrideActionBar",
-	"MainMenuBarVehicleLeaveButton", "MainStatusTrackingBarContainer", "SecondaryStatusTrackingBarContainer",
-};
+local stockPoints = {};
 
-local function ButtonBounds(frame, scale)
-	local x, y, w, h = frame:GetRect();
-	if Private.IsSecret(x) or Private.IsSecret(y) or Private.IsSecret(w) or Private.IsSecret(h) or not (x and y and w and h) then
-		return;
+local function RestoreForeverButtons()
+	if IsInCombatLockdown() then return; end
+	for child, saved in pairs(stockPoints) do
+		if not child:IsForbidden() and not child:IsProtected() then
+			if child:GetParent() == MicroMenu then
+				local point, relative, anchor, x, y = child:GetPoint(1);
+				if point == "CENTER" and relative == MicroMenu and anchor == "CENTER" and child:GetNumPoints() == 1
+					and not Private.IsSecret(x) and not Private.IsSecret(y)
+					and math.abs(x - saved.dx) < 0.01 and math.abs(y - saved.dy) < 0.01 then
+					child:ClearAllPoints();
+					child:SetPoint(saved.point, MicroMenu, saved.point, saved.x, saved.y);
+				end
+				local scale = child:GetScale();
+				if not Private.IsSecret(scale) and math.abs(scale - saved.scale) < 0.0001 then child:SetScale(1); end
+			end
+			stockPoints[child] = nil;
+		end
 	end
-	local frameScale = frame:GetEffectiveScale();
-	if Private.IsSecret(frameScale) then return; end
-	local s = frameScale / scale;
-	return { frame = frame, x = (x + w / 2) * s, y = (y + h / 2) * s, w = w * s / 2, h = h * s / 2 };
 end
 
 local function PositionForeverButton(button)
-	if not MicroMenu:IsVisible() or MicroMenu:GetParent() ~= MicroMenuContainer or (EditModeManagerFrame and EditModeManagerFrame:IsEditModeActive()) then
+	RestoreForeverButtons();
+	if next(stockPoints) then return false; end
+	if not MicroMenu:IsVisible() or MicroMenu:GetParent() ~= MicroMenuContainer or MicroMenu.isStacked
+		or (EditModeManagerFrame and EditModeManagerFrame:IsEditModeActive()) then
 		return false;
 	end
 
-	local scale, containerScale = MicroMenu:GetEffectiveScale(), MicroMenuContainer:GetEffectiveScale();
-	if Private.IsSecret(scale) or Private.IsSecret(containerScale) then return false; end
-	button:SetScale(scale / containerScale);
-	local screen, menu = ButtonBounds(UIParent, scale), ButtonBounds(MicroMenu, scale);
-	if not screen or not menu then return false; end
-	local occupied = {};
-	local function AddFrame(frame)
-		if frame and frame:IsVisible() then
-			local bounds = ButtonBounds(frame, scale);
-			if not bounds then return false; end
-			occupied[frame] = bounds;
-		end
-		return true;
+	local children = MicroMenu:GetLayoutChildren();
+	local quest, points = nil, {};
+	for index, child in ipairs(children) do
+		if not child.GetScale or child:IsForbidden() or child:IsProtected() or child:GetParent() ~= MicroMenu
+			or child:GetNumPoints() ~= 1 then return false; end
+		local scale = child:GetScale();
+		if Private.IsSecret(scale) or scale ~= 1 then return false; end
+		local point, relative, anchor, x, y = child:GetPoint(1);
+		if relative ~= MicroMenu or point ~= anchor or Private.IsSecret(x) or Private.IsSecret(y) then return false; end
+		if point ~= "TOPLEFT" and point ~= "TOPRIGHT" and point ~= "BOTTOMLEFT" and point ~= "BOTTOMRIGHT" then return false; end
+		points[child] = { point = point, x = x, y = y };
+		if child == QuestLogMicroButton then quest = index; end
 	end
-	for _, name in ipairs(foreverBars) do
-		if not AddFrame(_G[name]) then return false; end
-	end
-	for _, child in ipairs({ MicroMenu:GetChildren() }) do
-		if child.layoutIndex and not AddFrame(child) then return false; end
-	end
+	if not quest then return false; end
 
-	local width, height = button:GetSize();
-	local function Place(anchor, dx, dy, padding)
-		if not anchor then return false; end
-		local x = anchor.x + dx * (anchor.w + width / 2 + (padding or 3));
-		local y = anchor.y + dy * (anchor.h + height / 2 + (padding or 3));
-		if math.abs(x - screen.x) + width / 2 > screen.w or math.abs(y - screen.y) + height / 2 > screen.h then return false; end
-		for _, other in pairs(occupied) do
-			if math.abs(x - other.x) < other.w + width / 2 and math.abs(y - other.y) < other.h + height / 2 then return false; end
-		end
-		button:ClearAllPoints();
-		button:SetPoint("CENTER", anchor.frame, "CENTER", x - anchor.x, y - anchor.y);
-		return true;
-	end
+	local horizontal = MicroMenu.isHorizontal;
+	local width, height = MicroMenu:GetSize();
+	local menuScale, parentScale = MicroMenu:GetEffectiveScale(), MicroMenuContainer:GetEffectiveScale();
+	if Private.IsSecret(width) or Private.IsSecret(height) or Private.IsSecret(menuScale) or Private.IsSecret(parentScale) then return false; end
+	local w, h = button:GetSize();
+	local size = horizontal and w or h;
+	local spacing = size + (horizontal and MicroMenu.childXPadding or MicroMenu.childYPadding);
+	local span = horizontal and width or height;
+	if span < size or spacing <= 0 then return false; end
+	local scale = math.min(1, span / (size + #children * spacing));
+	local dx = horizontal and (MicroMenu.layoutFramesGoingRight and spacing or -spacing) or 0;
+	local dy = horizontal and 0 or (MicroMenu.layoutFramesGoingUp and spacing or -spacing);
 
-	local vertical = MicroMenu.isHorizontal == false;
-	if Place(occupied[QuestLogMicroButton], vertical and 0 or -1, vertical and 1 or 0, 0) then return true; end
-	occupied[MicroMenu] = menu;
-	return Place(menu, 1, 0) or Place(menu, -1, 0) or Place(occupied[BagsBar], 1, 0)
-		or Place(occupied[MainActionBar], -1, 0) or Place(menu, 0, 1) or Place(menu, 0, -1)
-		or Place(occupied[MainStatusTrackingBarContainer], 0, 1) or Place(occupied[MultiBarBottomRight], 0, 1);
+	-- Fit one more icon inside the existing row without moving the bags or action bars.
+	stockPoints = points;
+	table.insert(children, quest, button);
+	for index, child in ipairs(children) do
+		local offset = index - (#children + 1) / 2;
+		if child ~= button then
+			local saved = points[child];
+			saved.scale, saved.dx, saved.dy = scale, dx * offset, dy * offset;
+		end
+		child:SetScale(child == button and scale * menuScale / parentScale or scale);
+		child:ClearAllPoints();
+		child:SetPoint("CENTER", MicroMenu, "CENTER", dx * offset, dy * offset);
+	end
+	return true;
 end
 
 local function EnsureForeverButton()
@@ -396,8 +405,8 @@ local function EnsureForeverButton()
 	foreverButton = button;
 	button:Hide();
 	button:SetSize(32, 40);
-	local caps = MainActionBar and MainActionBar.EndCaps;
-	button:SetFrameLevel(math.max(MicroMenu:GetFrameLevel(), caps and caps:GetFrameLevel() or 0) + 1);
+	button:SetHitRectInsets(3, 3, 3, 3);
+	button:SetFrameLevel(MicroMenu:GetFrameLevel() + 2);
 	button.commandName = "TOGGLEACHIEVEMENT";
 	button.Background = button:CreateTexture(nil, "BACKGROUND");
 	button.Background:SetPoint("CENTER");
@@ -417,7 +426,6 @@ local function EnsureForeverButton()
 
 	local queued;
 	local function Refresh()
-		queued = false;
 		if IsInCombatLockdown() then return; end
 		button:SetShown(PositionForeverButton(button));
 		Achievements.AchievementMicroButton_Update();
@@ -425,7 +433,10 @@ local function EnsureForeverButton()
 	local function QueueRefresh()
 		if not queued and not IsInCombatLockdown() then
 			queued = true;
-			C_Timer.After(0, Refresh);
+			C_Timer.After(0, function()
+				queued = false;
+				Refresh();
+			end);
 		end
 	end
 	for _, event in ipairs({ "PLAYER_ENTERING_WORLD", "PLAYER_REGEN_ENABLED", "EDIT_MODE_LAYOUTS_UPDATED",
@@ -433,6 +444,9 @@ local function EnsureForeverButton()
 		pcall(button.RegisterEvent, button, event);
 	end
 	button:SetScript("OnEvent", QueueRefresh);
+	-- Restore normal sizes before the grid measures its children, then fit the row again.
+	hooksecurefunc(MicroMenu, "ShouldUpdateLayout", RestoreForeverButtons);
+	hooksecurefunc(MicroMenu, "Layout", Refresh);
 	EventRegistry:RegisterCallback("EditMode.Enter", QueueRefresh, button);
 	EventRegistry:RegisterCallback("EditMode.Exit", QueueRefresh, button);
 	QueueRefresh();

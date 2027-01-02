@@ -1,5 +1,10 @@
 # Changelog
 
+## [v1.2.7](https://github.com/Deathwing/Achievements/releases/tag/v1.2.7) (2027-01-02)
+
+- On WoW Forever, the Achievements button is back in the menu bar, just before the Quest Log.
+- On WoW Forever, Explore Moonglade now requires your character to discover Lake Elune'ara.
+
 ## [v1.2.6](https://github.com/Deathwing/Achievements/releases/tag/v1.2.6) (2027-01-02)
 
 - WoW Forever now fills in missing exploration progress, including Zul'Gurub.
