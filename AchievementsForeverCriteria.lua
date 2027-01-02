@@ -1,4 +1,4 @@
--- Forever: combat criteria from unit, loot, chat, death-recap and damage-meter signals.
+-- Forever: native exploration and combat criteria.
 
 local Achievements = _G.Achievements;
 if not Achievements then
@@ -58,12 +58,53 @@ local knownIncomingAuras = {};
 local meterTotals = {};
 local pendingMeterSessions = {};
 local pendingDeath;
+local activeEncounter;
 local gatherCast;
 local gatherLootWindow = false;
 local lootedCorpses = {};
 local tapDeniedUnits = {};
 
 local IsSecret = Private.IsSecret;
+
+-- Zul'Gurub has an exploration criterion but no map tile in Forever.
+local nativeInfo = GetAchievementInfo;
+local nativeCriterion = GetAchievementCriteriaInfoByID;
+function Resolvers.MergeNativeExploration(explored, zone)
+	local data = Private.data;
+	local trees = data.criteriaByAchievement[zone];
+	local first = trees and data.criteriaTrees[trees[1]];
+	local criterion = first and data.criteria[first.criteriaID];
+	if not nativeInfo or not criterion or criterion.type ~= CRITERIA_TYPE.REVEAL_WORLD_MAP_OVERLAY then
+		return false;
+	end
+
+	local id, _, _, complete, _, _, _, _, _, _, _, guild, earnedByMe = nativeInfo(zone);
+	if IsSecret(id) or id ~= zone or IsSecret(guild) or guild or IsSecret(complete) or type(complete) ~= "boolean" then
+		return false;
+	end
+	if complete and (IsSecret(earnedByMe) or earnedByMe ~= true) then
+		return false;
+	end
+
+	local changed = false;
+	for _, tree in ipairs(trees) do
+		local criterionID = data.criteriaTrees[tree].criteriaID;
+		local row = data.criteria[criterionID];
+		if row and row.type == CRITERIA_TYPE.REVEAL_WORLD_MAP_OVERLAY and not explored[row.asset] then
+			local earned = complete;
+			if not earned and nativeCriterion then
+				local _, kind, done, _, _, _, _, asset, _, returnedID = nativeCriterion(zone, criterionID);
+				earned = not IsSecret(done) and done == true and not IsSecret(kind) and kind == row.type
+					and not IsSecret(asset) and asset == row.asset and not IsSecret(returnedID) and returnedID == criterionID;
+			end
+			if earned then
+				explored[row.asset] = true;
+				changed = true;
+			end
+		end
+	end
+	return changed;
+end
 
 local function PruneExpired(entries, now, window)
 	for key, entry in pairs(entries) do
@@ -184,6 +225,13 @@ local function RestoreBlindCredits(saved, now, serverNow)
 	end
 end
 
+local function EncounterMap()
+	if not GetInstanceInfo then return; end
+	local _, kind, _, _, _, _, _, mapID = GetInstanceInfo();
+	if IsSecret(kind) or (kind ~= "party" and kind ~= "raid") or IsSecret(mapID) or type(mapID) ~= "number" or mapID <= 0 then return; end
+	return mapID;
+end
+
 -- Saved as server times: GetTime restarts with the computer.
 local function SaveKillCredit()
 	local db = rawget(_G, "AchievementsCharacterDB");
@@ -198,6 +246,9 @@ local function SaveKillCredit()
 		creditedCreatureAt = SaveEntries(creditedCreatureAt, now, serverNow, KILL_DEDUPE_WINDOW),
 		blindCredits = SaveBlindCredits(now, serverNow),
 	};
+	if activeEncounter and activeEncounter.mapID then
+		saved.encounter = { id = activeEncounter.id, mapID = activeEncounter.mapID, at = serverNow - math.floor(now - activeEncounter.at) };
+	end
 	db.foreverKillCredit = next(saved) and saved or nil;
 end
 
@@ -213,6 +264,20 @@ local function RestoreKillCredit()
 	RestoreEntries(creditedKills, saved.creditedKills, now, serverNow, KILL_DEDUPE_WINDOW);
 	RestoreEntries(creditedCreatureAt, saved.creditedCreatureAt, now, serverNow, KILL_DEDUPE_WINDOW);
 	RestoreBlindCredits(saved.blindCredits, now, serverNow);
+end
+
+-- A reload during a new pull must not turn its kill into a duplicate of the previous run.
+local function ResumeEncounter(reloading)
+	local saved = AchievementsCharacterDB and AchievementsCharacterDB.foreverKillCredit;
+	if type(saved) ~= "table" then return; end
+	local encounter = saved.encounter;
+	saved.encounter = nil;
+	if IsSecret(reloading) or reloading ~= true or type(encounter) ~= "table"
+		or type(encounter.id) ~= "number" or type(encounter.at) ~= "number"
+		or not encounter.mapID or encounter.mapID ~= EncounterMap() then return; end
+	local age = GetServerTime() - encounter.at;
+	if age < 0 or age > KILL_DEDUPE_WINDOW then return; end
+	return { id = encounter.id, mapID = encounter.mapID, at = GetTime() - age };
 end
 
 local function ScheduleRefresh(refreshTypes, reason)
@@ -317,8 +382,14 @@ local function TakeBlindCredit(creatureID, now, aliveAt, trivial)
 	for index, token in ipairs(tokens or {}) do
 		local age = now - token.at;
 		local matches = age < math.min(token.match, NAME_KILL_WINDOW) or (age < token.window and not (aliveAt and aliveAt > token.at));
-		if matches and not (trivial and token.xpAt) and (not pick or token.at + token.window < tokens[pick].at + tokens[pick].window) then
-			pick = index;
+		if matches and not (trivial and token.xpAt) then
+			if soloFight and token == soloFight.bossToken then
+				pick = index;
+				break;
+			end
+			if not pick or token.at + token.window < tokens[pick].at + tokens[pick].window then
+				pick = index;
+			end
 		end
 	end
 	if not pick then
@@ -353,7 +424,7 @@ local function TakeLootXP(creatureID, aliveAt, token)
 	end
 end
 
-local function CreditCreatureKill(guid, creatureID, blindSource, fromLoot, xpAt)
+local function CreditCreatureKill(guid, creatureID, blindSource, fromLoot, xpAt, encounterStart)
 	if not fromLoot and blindSource ~= BLIND_ENCOUNTER then soloFight = nil; end
 	local now = GetTime();
 	PruneState(now);
@@ -373,7 +444,8 @@ local function CreditCreatureKill(guid, creatureID, blindSource, fromLoot, xpAt)
 		pendingDeadUnits[guid] = nil;
 		aliveAt = engaged and engaged.at;
 	else
-		if creditedCreatureAt[creatureID] and now - creditedCreatureAt[creatureID] < blindSource.match then
+		local previous = creditedCreatureAt[creatureID];
+		if previous and now - previous < blindSource.match and (not encounterStart or previous >= encounterStart) then
 			return false;
 		end
 		blindCredits[creatureID] = blindCredits[creatureID] or {};
@@ -451,21 +523,19 @@ local function UnitTargetsPlayerGroup(unit)
 	if not UnitExists(targetUnit) then
 		return false;
 	end
-	return Readable(UnitIsUnit(targetUnit, "player")) or Readable(UnitIsUnit(targetUnit, "pet")) or UnitInParty(targetUnit) or Readable(UnitInRaid(targetUnit));
+	return Readable(UnitIsUnit(targetUnit, "player")) or Readable(UnitIsUnit(targetUnit, "pet")) or Readable(UnitInParty(targetUnit)) or Readable(UnitInRaid(targetUnit));
 end
 
 local function RememberPlayerUnit(unit, guid)
 	local name = UnitName(unit);
-	if not IsSecret(name) and name and UnitCanAttack("player", unit) then
+	if not IsSecret(name) and name and Readable(UnitCanAttack("player", unit)) then
 		local fullName = Private.UnitFullName(unit);
-		if fullName then
+		if fullName and fullName ~= name then
 			playerGUIDByName[fullName] = guid;
 		end
-		-- Read only when no exact name matches; a first name shared by two players reads as unknown.
-		if fullName ~= name then
-			local known = playerGUIDByFirstName[name];
-			playerGUIDByFirstName[name] = (known == nil or known == guid) and guid or false;
-		end
+		-- A missing surname must not turn a first name into an exact match.
+		local known = playerGUIDByFirstName[name];
+		playerGUIDByFirstName[name] = (known == nil or known == guid) and guid or false;
 		Resolvers.CacheTargetFacts(guid, unit, nil, nil);
 	end
 end
@@ -474,6 +544,10 @@ local function CheckTap(unit, guid)
 	local denied = UnitIsTapDenied(unit);
 	if IsSecret(denied) or denied then
 		tapDeniedUnits[guid] = GetTime();
+		-- A denied corpse can lose its tap flag before the loot window opens.
+		if not IsSecret(denied) and Readable(UnitIsDead(unit)) then
+			lootedCorpses[guid] = tapDeniedUnits[guid];
+		end
 		engagedUnits[guid], pendingDeadUnits[guid] = nil, nil;
 		return false;
 	end
@@ -548,7 +622,10 @@ local function HandleUnitDied(guid)
 	return false;
 end
 
-local function RecordEncounterUnits(name, success, encounterUnitStatus)
+local function RecordEncounterUnits(id, name, success, encounterUnitStatus)
+	-- A new pull can kill the same boss again while the old corpse is still remembered.
+	local started = activeEncounter and not IsSecret(id) and id == activeEncounter.id and activeEncounter.at;
+	activeEncounter = nil;
 	if IsSecret(success) or (success ~= 1 and success ~= true) or IsSecret(encounterUnitStatus) or type(encounterUnitStatus) ~= "table" then
 		soloFight = nil;
 		return false;
@@ -562,11 +639,12 @@ local function RecordEncounterUnits(name, success, encounterUnitStatus)
 	end
 	local recorded = false;
 	for _, status in ipairs(encounterUnitStatus) do
-		local creatureID = type(status) == "table" and status.creatureID;
-		local health = type(status) == "table" and status.remainingHealthPercent;
+		local readable = not IsSecret(status) and type(status) == "table";
+		local creatureID = readable and status.creatureID;
+		local health = readable and status.remainingHealthPercent;
 		local dead = not IsSecret(health) and tonumber(health) == 0;
 		if dead and not IsSecret(creatureID) and creatureID and tonumber(creatureID) and tonumber(creatureID) > 0 then
-			recorded = CreditCreatureKill(nil, tonumber(creatureID), BLIND_ENCOUNTER) or recorded;
+			recorded = CreditCreatureKill(nil, tonumber(creatureID), BLIND_ENCOUNTER, nil, nil, started) or recorded;
 		end
 	end
 	if not recorded then soloFight = nil; end
@@ -994,6 +1072,10 @@ Achievements.RecordPlayerDeath = function()
 	return true;
 end;
 
+function Achievements.FinishPendingPlayerDeath()
+	if pendingDeath then pendingDeath(true); end
+end
+
 local METER_CRITERIA_BY_TYPE;
 local function GetMeterCriteriaByType()
 	if METER_CRITERIA_BY_TYPE then
@@ -1100,7 +1182,10 @@ local function RegisterEventSafe(event)
 	return pcall(eventFrame.RegisterEvent, eventFrame, event);
 end
 
+RegisterEventSafe("ENCOUNTER_START");
 RegisterEventSafe("ENCOUNTER_END");
+RegisterEventSafe("CRITERIA_EARNED");
+RegisterEventSafe("ACHIEVEMENT_EARNED");
 RegisterEventSafe("PLAYER_TARGET_CHANGED");
 RegisterEventSafe("PLAYER_FOCUS_CHANGED");
 RegisterEventSafe("UPDATE_MOUSEOVER_UNIT");
@@ -1157,8 +1242,15 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5,
 		pcall(HandleUnitDied, arg1);
 	elseif event == "UNIT_COMBAT" then
 		pcall(RecordPlayerCombatText, arg1, arg2, arg4);
+	elseif event == "CRITERIA_EARNED" or event == "ACHIEVEMENT_EARNED" then
+		if not IsSecret(arg1) and Resolvers.UpdateNativeExploration(arg1) then
+			Resolvers.ScheduleCriteriaTypesRefresh(CRITERIA_TYPE.REVEAL_WORLD_MAP_OVERLAY, true, 0.15, event);
+		end
+	elseif event == "ENCOUNTER_START" then
+		activeEncounter = not IsSecret(arg1) and type(arg1) == "number" and arg1 > 0
+			and { id = arg1, at = GetTime(), mapID = EncounterMap() } or nil;
 	elseif event == "ENCOUNTER_END" then
-		pcall(RecordEncounterUnits, arg2, arg5, arg6);
+		pcall(RecordEncounterUnits, arg1, arg2, arg5, arg6);
 	elseif event == "LOOT_READY" or event == "LOOT_OPENED" then
 		if not pcall(RecordLootSources, event) then soloFight = nil; end
 	elseif event == "LOOT_CLOSED" then
@@ -1181,7 +1273,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5,
 	elseif resetFight[event] then
 		soloFight = nil;
 		-- An outdoor creature and a dungeon creature can share a name.
-		if event == "PLAYER_ENTERING_WORLD" then creatureIDByName = {}; end
+		if event == "PLAYER_ENTERING_WORLD" then creatureIDByName, activeEncounter = {}, ResumeEncounter(arg2); end
 	elseif event == "PLAYER_REGEN_ENABLED" then
 		lastCombatEndedAt = GetTime();
 		if soloFight then soloFight.ended = lastCombatEndedAt; end
@@ -1199,7 +1291,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5,
 		soloFight = nil;
 		for confirm in pairs(pendingXP) do confirm(); end
 		pcall(SaveKillCredit);
-		if pendingDeath then pendingDeath(true); end
+		Achievements.FinishPendingPlayerDeath();
 	end
 end);
 

@@ -66,7 +66,7 @@ if Achievements.IS_FOREVER then
 	function Private.IsSelfName(name, allowFirstName)
 		local normalised = Private.NormaliseForeverName(name);
 		local own = normalised and Private.UnitFullName("player");
-		if not own then
+		if not own or not own:find(" ", 1, true) then
 			return false;
 		end
 		normalised, own = string.lower(normalised), string.lower(own);
@@ -97,6 +97,11 @@ if Achievements.IS_FOREVER then
 		return false;
 	end
 else
+	function Private.IsLocalRealm(realm)
+		realm = SquashRealm(realm);
+		return realm ~= "" and (realm == SquashRealm(GetNormalizedRealmName and GetNormalizedRealmName()) or realm == SquashRealm(GetRealmName()));
+	end
+
 	-- Your bare name or Name-<your realm>; a name from any other realm is never you.
 	function Private.IsSelfName(name)
 		if Private.IsSecret(name) or type(name) ~= "string" then
@@ -111,11 +116,7 @@ else
 		if string.lower(base or name) ~= string.lower(own) then
 			return false;
 		end
-		if not base then
-			return true;
-		end
-		realm = SquashRealm(realm);
-		return realm ~= "" and (realm == SquashRealm(GetNormalizedRealmName and GetNormalizedRealmName()) or realm == SquashRealm(GetRealmName()));
+		return not base or Private.IsLocalRealm(realm);
 	end
 end
 

@@ -266,7 +266,7 @@ function ToggleAchievementFrame(showStats)
 end
 end
 
-if DefineAPI("AchievementMicroButton_Update") then
+if not FOREVER then
 function AchievementMicroButton_Update()
 	return Achievements.AchievementMicroButton_Update();
 end

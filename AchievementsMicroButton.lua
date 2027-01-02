@@ -323,7 +323,124 @@ local function LayoutLegacyAchievementMicroButton(button)
 	return true;
 end
 
+-- Forever's action bars share the micro menu layout. Keep Blizzard's grid and button scripts secure.
+local foreverButton;
+local foreverBars = {
+	"MainActionBar", "BagsBar", "MultiBarBottomLeft", "MultiBarBottomRight", "MultiBarLeft", "MultiBarRight",
+	"MultiBar5", "MultiBar6", "MultiBar7", "StanceBar", "PetActionBar", "PossessActionBar", "OverrideActionBar",
+	"MainMenuBarVehicleLeaveButton", "MainStatusTrackingBarContainer", "SecondaryStatusTrackingBarContainer",
+};
+
+local function ButtonBounds(frame, scale)
+	local x, y, w, h = frame:GetRect();
+	if Private.IsSecret(x) or Private.IsSecret(y) or Private.IsSecret(w) or Private.IsSecret(h) or not (x and y and w and h) then
+		return;
+	end
+	local frameScale = frame:GetEffectiveScale();
+	if Private.IsSecret(frameScale) then return; end
+	local s = frameScale / scale;
+	return { frame = frame, x = (x + w / 2) * s, y = (y + h / 2) * s, w = w * s / 2, h = h * s / 2 };
+end
+
+local function PositionForeverButton(button)
+	if not MicroMenu:IsVisible() or MicroMenu:GetParent() ~= MicroMenuContainer or (EditModeManagerFrame and EditModeManagerFrame:IsEditModeActive()) then
+		return false;
+	end
+
+	local scale, containerScale = MicroMenu:GetEffectiveScale(), MicroMenuContainer:GetEffectiveScale();
+	if Private.IsSecret(scale) or Private.IsSecret(containerScale) then return false; end
+	button:SetScale(scale / containerScale);
+	local screen, menu = ButtonBounds(UIParent, scale), ButtonBounds(MicroMenu, scale);
+	if not screen or not menu then return false; end
+	local occupied = {};
+	local function AddFrame(frame)
+		if frame and frame:IsVisible() then
+			local bounds = ButtonBounds(frame, scale);
+			if not bounds then return false; end
+			occupied[frame] = bounds;
+		end
+		return true;
+	end
+	for _, name in ipairs(foreverBars) do
+		if not AddFrame(_G[name]) then return false; end
+	end
+	for _, child in ipairs({ MicroMenu:GetChildren() }) do
+		if child.layoutIndex and not AddFrame(child) then return false; end
+	end
+
+	local width, height = button:GetSize();
+	local function Place(anchor, dx, dy, padding)
+		if not anchor then return false; end
+		local x = anchor.x + dx * (anchor.w + width / 2 + (padding or 3));
+		local y = anchor.y + dy * (anchor.h + height / 2 + (padding or 3));
+		if math.abs(x - screen.x) + width / 2 > screen.w or math.abs(y - screen.y) + height / 2 > screen.h then return false; end
+		for _, other in pairs(occupied) do
+			if math.abs(x - other.x) < other.w + width / 2 and math.abs(y - other.y) < other.h + height / 2 then return false; end
+		end
+		button:ClearAllPoints();
+		button:SetPoint("CENTER", anchor.frame, "CENTER", x - anchor.x, y - anchor.y);
+		return true;
+	end
+
+	local vertical = MicroMenu.isHorizontal == false;
+	if Place(occupied[QuestLogMicroButton], vertical and 0 or -1, vertical and 1 or 0, 0) then return true; end
+	occupied[MicroMenu] = menu;
+	return Place(menu, 1, 0) or Place(menu, -1, 0) or Place(occupied[BagsBar], 1, 0)
+		or Place(occupied[MainActionBar], -1, 0) or Place(menu, 0, 1) or Place(menu, 0, -1)
+		or Place(occupied[MainStatusTrackingBarContainer], 0, 1) or Place(occupied[MultiBarBottomRight], 0, 1);
+end
+
+local function EnsureForeverButton()
+	if foreverButton or IsInCombatLockdown() or not MicroMenu or not MicroMenuContainer then return foreverButton; end
+	local button = CreateFrame("Button", nil, MicroMenuContainer, "QuickKeybindButtonTemplate");
+	foreverButton = button;
+	button:Hide();
+	button:SetSize(32, 40);
+	local caps = MainActionBar and MainActionBar.EndCaps;
+	button:SetFrameLevel(math.max(MicroMenu:GetFrameLevel(), caps and caps:GetFrameLevel() or 0) + 1);
+	button.commandName = "TOGGLEACHIEVEMENT";
+	button.Background = button:CreateTexture(nil, "BACKGROUND");
+	button.Background:SetPoint("CENTER");
+	LoadMicroButtonTextures(button, "Achievements");
+	button:HookScript("OnEnter", function(self)
+		if KeybindFrames_InQuickKeybindMode() then return; end
+		GameTooltip:SetOwner(self, "ANCHOR_RIGHT");
+		GameTooltip:SetText(MicroButtonTooltipText(ACHIEVEMENT_BUTTON or "Achievements", self.commandName));
+		GameTooltip:Show();
+	end);
+	button:HookScript("OnLeave", function(self)
+		if GameTooltip:GetOwner() == self then GameTooltip:Hide(); end
+	end);
+	button:HookScript("OnClick", function()
+		if not KeybindFrames_InQuickKeybindMode() then Achievements.ToggleAchievementFrame(); end
+	end);
+
+	local queued;
+	local function Refresh()
+		queued = false;
+		if IsInCombatLockdown() then return; end
+		button:SetShown(PositionForeverButton(button));
+		Achievements.AchievementMicroButton_Update();
+	end
+	local function QueueRefresh()
+		if not queued and not IsInCombatLockdown() then
+			queued = true;
+			C_Timer.After(0, Refresh);
+		end
+	end
+	for _, event in ipairs({ "PLAYER_ENTERING_WORLD", "PLAYER_REGEN_ENABLED", "EDIT_MODE_LAYOUTS_UPDATED",
+		"DISPLAY_SIZE_CHANGED", "UI_SCALE_CHANGED", "UPDATE_OVERRIDE_ACTIONBAR" }) do
+		pcall(button.RegisterEvent, button, event);
+	end
+	button:SetScript("OnEvent", QueueRefresh);
+	EventRegistry:RegisterCallback("EditMode.Enter", QueueRefresh, button);
+	EventRegistry:RegisterCallback("EditMode.Exit", QueueRefresh, button);
+	QueueRefresh();
+	return button;
+end
+
 local function EnsureAchievementMicroButton()
+	if FOREVER then return EnsureForeverButton(); end
 	if AchievementMicroButton then
 		if IsInCombatLockdown() then
 			return AchievementMicroButton;
@@ -333,12 +450,6 @@ local function EnsureAchievementMicroButton()
 		HookMicroMenuButtonInfos();
 		InsertAchievementMicroButtonIntoLiveMenu(AchievementMicroButton);
 		LayoutLegacyAchievementMicroButton(AchievementMicroButton);
-		if FOREVER and not AchievementMicroButton.achievementsAddonClickHooked then
-			AchievementMicroButton:SetScript("OnClick", function()
-				Achievements.ToggleAchievementFrame();
-			end);
-			AchievementMicroButton.achievementsAddonClickHooked = true;
-		end
 		return AchievementMicroButton;
 	end
 
@@ -365,7 +476,7 @@ local function EnsureAchievementMicroButton()
 end
 
 local function HookUpdateMicroButtons()
-	if updateMicroButtonsHooked or not UpdateMicroButtons then
+	if FOREVER or updateMicroButtonsHooked or not UpdateMicroButtons then
 		return;
 	end
 
@@ -1213,6 +1324,15 @@ end
 
 function Achievements.AchievementMicroButton_Update()
 	if IsInCombatLockdown() then
+		return;
+	end
+
+	if FOREVER then
+		if foreverButton then
+			local pushed = AchievementsFrame and AchievementsFrame:IsShown();
+			foreverButton:SetButtonState(pushed and "PUSHED" or "NORMAL", pushed);
+			foreverButton.Background:SetAtlas(pushed and "UI-HUD-MicroMenu-ButtonBG-Down" or "UI-HUD-MicroMenu-ButtonBG-Up", true);
+		end
 		return;
 	end
 

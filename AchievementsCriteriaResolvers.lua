@@ -1005,45 +1005,45 @@ local function GetWorldMapOverlaysByArtID()
 	return worldMapOverlaysByArtID;
 end
 
-local function ExploredTextureMatchesOverlay(exploredTexture, overlay)
-	local hitRect = exploredTexture.hitRect;
-	if not hitRect then
+local function ExploredTextureMatchesOverlay(texture, overlay)
+	if texture.textureWidth ~= overlay.textureWidth or texture.textureHeight ~= overlay.textureHeight
+		or texture.offsetX ~= overlay.offsetX or texture.offsetY ~= overlay.offsetY then
 		return false;
 	end
+	local hitRect = texture.hitRect;
+	if not hitRect then
+		return Achievements.IS_FOREVER and overlay.hitRectTop == 0 and overlay.hitRectBottom == 0
+			and overlay.hitRectLeft == 0 and overlay.hitRectRight == 0;
+	end
 
-	return exploredTexture.textureWidth == overlay.textureWidth
-		and exploredTexture.textureHeight == overlay.textureHeight
-		and exploredTexture.offsetX == overlay.offsetX
-		and exploredTexture.offsetY == overlay.offsetY
-		and hitRect.top == overlay.hitRectTop
-		and hitRect.bottom == overlay.hitRectBottom
-		and hitRect.left == overlay.hitRectLeft
-		and hitRect.right == overlay.hitRectRight;
+	return not Private.IsSecret(hitRect.top) and not Private.IsSecret(hitRect.bottom)
+		and not Private.IsSecret(hitRect.left) and not Private.IsSecret(hitRect.right)
+		and hitRect.top == overlay.hitRectTop and hitRect.bottom == overlay.hitRectBottom
+		and hitRect.left == overlay.hitRectLeft and hitRect.right == overlay.hitRectRight;
 end
 
--- Merge the explored overlays for a single uiMapID into `exploredOverlays`.
--- World-map overlays are revealed permanently, so this only ever needs to set
--- bits to true. Returns true when at least one new overlay was discovered.
--- Attached to Resolvers (instead of a chunk-level local) to stay under Lua
--- 5.1's 200 active local/upvalue limit in this large file.
 function Resolvers.MergeExploredOverlaysForMap(exploredOverlays, uiMapID, overlaysByArtID)
 	local uiMapArtID = C_Map.GetMapArtID(uiMapID);
-	local overlays = uiMapArtID and overlaysByArtID[uiMapArtID] or nil;
+	local overlays = not Private.IsSecret(uiMapArtID) and uiMapArtID and overlaysByArtID[uiMapArtID];
 	if not overlays then
 		return false;
 	end
 
 	local exploredTextures = C_MapExplorationInfo.GetExploredMapTextures(uiMapID);
-	if not exploredTextures then
+	if Private.IsSecret(exploredTextures) or not exploredTextures then
 		return false;
 	end
 
 	local discovered = false;
-	for _, exploredTexture in ipairs(exploredTextures) do
-		for _, overlay in ipairs(overlays) do
-			if not exploredOverlays[overlay.id] and ExploredTextureMatchesOverlay(exploredTexture, overlay) then
-				exploredOverlays[overlay.id] = true;
-				discovered = true;
+	for _, texture in ipairs(exploredTextures) do
+		if not Private.IsSecret(texture) and not Private.IsSecret(texture.textureWidth)
+			and not Private.IsSecret(texture.textureHeight) and not Private.IsSecret(texture.offsetX)
+			and not Private.IsSecret(texture.offsetY) and not Private.IsSecret(texture.hitRect) then
+			for _, overlay in ipairs(overlays) do
+				if not exploredOverlays[overlay.id] and ExploredTextureMatchesOverlay(texture, overlay) then
+					exploredOverlays[overlay.id] = true;
+					discovered = true;
+				end
 			end
 		end
 	end
@@ -1058,7 +1058,20 @@ local function BuildExploredWorldMapOverlayCache()
 		Resolvers.MergeExploredOverlaysForMap(exploredOverlays, uiMapID, overlaysByArtID);
 	end
 
+	if Resolvers.MergeNativeExploration then
+		for achievementID in pairs(data.criteriaByAchievement) do
+			Resolvers.MergeNativeExploration(exploredOverlays, achievementID);
+		end
+	end
 	return exploredOverlays;
+end
+
+function Resolvers.UpdateNativeExploration(achievementID)
+	if exploredWorldMapOverlayCache and Resolvers.MergeNativeExploration and Resolvers.MergeNativeExploration(exploredWorldMapOverlayCache, achievementID) then
+		Private.MarkCriteriaSourceChanged("exploration");
+		return true;
+	end
+	return false;
 end
 
 -- Incremental update used on MAP_EXPLORATION_UPDATED. Instead of throwing away
@@ -1075,7 +1088,7 @@ function Resolvers.UpdateExploredWorldMapOverlaysForCurrentMap()
 	end
 
 	local uiMapID = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player");
-	if not uiMapID then
+	if Private.IsSecret(uiMapID) or not uiMapID then
 		return false;
 	end
 
@@ -1353,20 +1366,19 @@ local function GetFactionCounts()
 	return factionCountCache;
 end
 
-local function GetContainerNumSlotsCompat(bagID)
-	return C_Container.GetContainerNumSlots(bagID) or 0;
-end
-
 local function GetContainerItemIDCompat(bagID, slotID)
 	return C_Container.GetContainerItemID(bagID, slotID);
 end
 
 local function GetContainerItemCountCompat(bagID, slotID)
 	local itemInfo, itemCount = C_Container.GetContainerItemInfo(bagID, slotID);
+	if Private.IsSecret(itemInfo) then return nil; end
 	if type(itemInfo) == "table" then
-		return itemInfo.stackCount or itemInfo.quantity or 1;
+		itemCount = itemInfo.stackCount;
+		if Private.IsSecret(itemCount) then return nil; end
+		if itemCount == nil then itemCount = itemInfo.quantity; end
 	end
-	return itemCount or 1;
+	if not Private.IsSecret(itemCount) and type(itemCount) == "number" then return itemCount; end
 end
 
 local function CountEquippedItemID(itemID)
@@ -1375,23 +1387,31 @@ local function CountEquippedItemID(itemID)
 		equippedCounts = {};
 		for inventorySlotID = 1, 19 do
 			local equippedItemID = GetInventoryItemID("player", inventorySlotID);
-			if equippedItemID and not Private.IsSecret(equippedItemID) then
+			if Private.IsSecret(equippedItemID) then
+				equippedCounts.incomplete = true;
+			elseif equippedItemID then
 				equippedCounts[equippedItemID] = (equippedCounts[equippedItemID] or 0) + 1;
 			end
 		end
 		Resolvers.equippedItemCounts = equippedCounts;
 	end
 
-	return equippedCounts[itemID] or 0;
+	return equippedCounts[itemID] or 0, equippedCounts.incomplete;
 end
 
 local function CountBagItemID(itemID)
 	local bagCount = 0;
 	local maxBagID = NUM_BAG_SLOTS or 4;
 	for bagID = 0, maxBagID do
-		for slotID = 1, GetContainerNumSlotsCompat(bagID) do
-			if GetContainerItemIDCompat(bagID, slotID) == itemID then
-				bagCount = bagCount + GetContainerItemCountCompat(bagID, slotID);
+		local slots = C_Container.GetContainerNumSlots(bagID);
+		if Private.IsSecret(slots) or type(slots) ~= "number" then return nil; end
+		for slotID = 1, slots do
+			local id = GetContainerItemIDCompat(bagID, slotID);
+			if Private.IsSecret(id) then return nil; end
+			if id == itemID then
+				local count = GetContainerItemCountCompat(bagID, slotID);
+				if not count then return nil; end
+				bagCount = bagCount + count;
 			end
 		end
 	end
@@ -1411,18 +1431,22 @@ local function GetOwnedItemCount(itemID)
 
 	local quantity;
 	local ok, result = pcall(C_Item.GetItemCount, itemID, true, false);
+	if ok and Private.IsSecret(result) then
+		Resolvers.evaluationVolatile = true;
+		return nil;
+	end
 	if ok then
 		quantity = result;
 	end
 
-	local equippedCount = CountEquippedItemID(itemID);
+	local equippedCount, hiddenSlot = CountEquippedItemID(itemID);
 	if quantity == nil then
-		local bagCount = CountBagItemID(itemID);
-		if bagCount == nil and equippedCount == 0 then
+		local bagCount = not hiddenSlot and CountBagItemID(itemID) or nil;
+		if bagCount == nil then
 			Resolvers.evaluationVolatile = true;
 			return nil;
 		end
-		quantity = (bagCount or 0) + equippedCount;
+		quantity = bagCount + equippedCount;
 	elseif equippedCount > 0 then
 		quantity = math.max(quantity, equippedCount);
 	end
@@ -1748,6 +1772,28 @@ function Resolvers.GetBattleState()
 	return battleState;
 end
 
+-- A world entry can arrive before the instance type or PvP map is readable.
+function Resolvers.GetKnownInstance()
+	local _, instanceType, _, _, maxPlayers, _, _, mapID = GetInstanceInfo();
+	if Private.IsSecret(instanceType) then return nil; end
+	mapID = not Private.IsSecret(mapID) and tonumber(mapID) or nil;
+	if instanceType == "pvp" or instanceType == "arena" then
+		if not mapID or mapID <= 0 then return nil; end
+	elseif instanceType ~= "none" and instanceType ~= "party" and instanceType ~= "raid" and instanceType ~= "scenario" then
+		return nil;
+	end
+	-- Some arenas use the generic PvP type. A stale queue flag cannot turn a city or battleground into an arena.
+	if instanceType == "pvp" and not Resolvers.battlefieldObjectiveColumns[mapID] and IsActiveBattlefieldArena then
+		local active, rated = IsActiveBattlefieldArena();
+		if Private.IsSecret(active) then return nil; end
+		if active == true then
+			if Private.IsSecret(rated) or rated ~= true then return nil; end
+			instanceType = "arena";
+		end
+	end
+	return instanceType, mapID, maxPlayers;
+end
+
 function Resolvers.GetBattleStartedAt()
 	local elapsed;
 	if GetBattlefieldInstanceRunTime then
@@ -1776,7 +1822,7 @@ function Resolvers.GetBattlefieldInstanceNumber()
 	local found;
 	for index = 1, GetMaxBattlefieldID() do
 		local status, _, instanceNumber = GetBattlefieldStatus(index);
-		if status == "active" then
+		if not Private.IsSecret(status) and status == "active" then
 			if found ~= nil then
 				return nil;
 			end
@@ -1808,15 +1854,31 @@ function Resolvers.IsNewBattle(battleState, mapID)
 		return false;
 	end
 	local winner = GetBattlefieldWinner();
-	return Private.IsSecret(winner) or winner == nil;
+	return not Private.IsSecret(winner) and winner == nil;
 end
 
--- A battle under a minute old cannot be a rejoin: count from zero; otherwise the first scoreboard read is the baseline.
-function Resolvers.ResetBattleObjectives(battleState)
-	local startedAt, now = tonumber(battleState.startedAt), GetServerTime();
-	local fresh = startedAt ~= nil and now - startedAt < 60;
-	battleState.objectives = fresh and {} or nil;
-	battleState.objectivesCheckUntil = fresh and now + 60 or nil;
+-- On a fresh entry only, columns not yet readable start at zero.
+function Resolvers.SeedFreshBattleObjectives(battleState, enteredAt)
+	local startedAt = tonumber(battleState.startedAt);
+	if not startedAt or enteredAt - startedAt >= 60 then
+		return;
+	end
+	if not battleState.objectives then
+		battleState.objectives, battleState.objectivesCheckUntil = {}, enteredAt + 60;
+	end
+	for _, column in ipairs(Resolvers.battlefieldObjectiveColumns[battleState.mapID] or {}) do
+		battleState.objectives[column[1]] = battleState.objectives[column[1]] or 0;
+	end
+end
+
+-- The clock can still read zero on entry. Only the session that saw the join can retry.
+function Resolvers.UpdateBattleStart(battleState)
+	if battleState.startedAt then return; end
+	battleState.startedAt = Resolvers.GetBattleStartedAt();
+	if battleState.startedAt and Resolvers.pendingBattleEntryTime then
+		Resolvers.SeedFreshBattleObjectives(battleState, Resolvers.pendingBattleEntryTime);
+		Resolvers.pendingBattleEntryTime = nil;
+	end
 end
 
 function Resolvers.ResetCriteriaProgress(criteriaID)
@@ -1871,6 +1933,12 @@ function Resolvers.CriteriaAttemptActive(criteria)
 
 	local attempt = Resolvers.GetSavedCriteriaAttempts()[criteria.id];
 	if not attempt or attempt.active ~= true then
+		-- An untimed arena streak lasts until the next ranked loss, even across sessions.
+		if criteria.startEvent == CRITERIA_START_EVENT.WIN_RANKED_ARENA_MATCH
+			and criteria.failEvent == CRITERIA_FAIL_EVENT.LOSE_RANKED_ARENA_MATCH and (criteria.startTimer or 0) == 0 then
+			local progress = Resolvers.GetSavedCriteriaProgress(criteria)[criteria.id];
+			return progress ~= nil and (progress.quantity or 0) > 0;
+		end
 		return false;
 	end
 
@@ -2224,7 +2292,8 @@ local function ResolveDailyQuestsCompleted(context)
 	-- Turn-ins accumulate under asset zero. Today's count can overlap that total.
 	local saved = Resolvers.GetSavedCriteriaAssetProgress(criteria)[CRITERIA_TYPE.DAILY_QUESTS_COMPLETED];
 	local total = saved and saved[0] and saved[0].quantity or 0;
-	local completedCount = math.max(total, DailyQuestCount() or 0);
+	local observed = AchievementsCharacterDB and AchievementsCharacterDB.dailyQuestsCompletedLastSeen;
+	local completedCount = math.max(total, DailyQuestCount() or 0, tonumber(observed) or 0);
 	return BuildResult(completedCount >= requiredQuantity, completedCount, requiredQuantity, nil, "daily-quests-completed");
 end
 
@@ -2400,8 +2469,8 @@ local function ResolveAssetCounter(context, sourceLabel)
 	if not criteria then
 		return ResolveSavedProgress(context);
 	end
-	-- Conditional criteria count only what passed their conditions; statistics keep the lifetime totals.
-	if Resolvers.UsesPerCriteriaProgress(criteria) and not Private.IsStatisticAchievement(context.achievement) then
+	-- Statistics such as 2v2 wins share a map with other brackets. Only their own counter passed the filter.
+	if Resolvers.UsesPerCriteriaProgress(criteria) then
 		return ResolveSavedProgress(context);
 	end
 
@@ -2634,7 +2703,7 @@ function Resolvers.RecordEquippedItemSlot(slot)
 end
 
 function Resolvers.GetWorldStateScanMapID(ctx)
-	if type(ctx) == "table" and ctx.mapID then
+	if type(ctx) == "table" and not Private.IsSecret(ctx.mapID) and ctx.mapID then
 		return Resolvers.ResolveWorldStateMapID(ctx.mapID);
 	end
 	local ok, _, _, _, _, _, _, _, instanceMapID = pcall(GetInstanceInfo);
@@ -2642,7 +2711,7 @@ function Resolvers.GetWorldStateScanMapID(ctx)
 	if mapID then
 		return mapID;
 	end
-	ok, instanceMapID = pcall(C_Map.GetBestMapForUnit, "player");
+	ok, instanceMapID = pcall(GetCurrentZoneAreaID);
 	mapID = ok and Resolvers.ResolveWorldStateMapID(instanceMapID) or nil;
 	if mapID then
 		return mapID;
@@ -2984,6 +3053,7 @@ function Resolvers.GetWorldStateZoneNameLookup()
 end
 
 function Resolvers.ResolveWorldStateMapID(mapID)
+	if Private.IsSecret(mapID) then return nil; end
 	mapID = tonumber(mapID);
 	if not mapID or mapID == 0 then
 		return nil;
@@ -2998,7 +3068,7 @@ function Resolvers.ResolveWorldStateMapID(mapID)
 end
 
 function Resolvers.GetWorldStateMapIDFromName(name)
-	if type(name) ~= "string" or name == "" then
+	if Private.IsSecret(name) or type(name) ~= "string" or name == "" then
 		return nil;
 	end
 	local lookup = Resolvers.GetWorldStateZoneNameLookup();
@@ -3012,12 +3082,12 @@ function Resolvers.GetActiveBattlefieldMapID()
 		return nil;
 	end
 	local maxOK, maxBattlefields = pcall(maxGetter);
-	if not maxOK or type(maxBattlefields) ~= "number" then
+	if not maxOK or Private.IsSecret(maxBattlefields) or type(maxBattlefields) ~= "number" then
 		return nil;
 	end
 	for battlefieldIndex = 1, maxBattlefields do
 		local ok, status, mapName = pcall(statusGetter, battlefieldIndex);
-		if ok and status == "active" then
+		if ok and not Private.IsSecret(status) and status == "active" then
 			local mapID = Resolvers.GetWorldStateMapIDFromName(mapName);
 			if mapID then
 				return mapID;
@@ -3100,17 +3170,15 @@ function Resolvers.RecordAlteracAreaPoiState(areaPoiID, owners)
 end
 
 function Resolvers.GetWorldStateScanUiMapID(ctx)
-	if type(ctx) == "table" and ctx.uiMapID then
+	if type(ctx) == "table" and not Private.IsSecret(ctx.uiMapID) and ctx.uiMapID then
 		return tonumber(ctx.uiMapID);
 	end
 	local mapID = Resolvers.GetWorldStateScanMapID(ctx);
-	local mapAPI = rawget and rawget(_G, "C_Map") or nil;
-	if type(mapAPI) == "table" and type(mapAPI.GetBestMapForUnit) == "function" then
-		local ok, uiMapID = pcall(mapAPI.GetBestMapForUnit, "player");
-		uiMapID = ok and tonumber(uiMapID) or nil;
-		if uiMapID and uiMapID ~= 0 and Resolvers.worldStateUiMapToInstanceID and Resolvers.worldStateUiMapToInstanceID[uiMapID] then
+	local ok, uiMapID = pcall(GetCurrentZoneAreaID);
+	if ok and uiMapID then
+		if Resolvers.worldStateUiMapToInstanceID[uiMapID] then
 			return uiMapID;
-		elseif uiMapID and Resolvers.worldStateInstanceToUiMapID and Resolvers.worldStateInstanceToUiMapID[uiMapID] then
+		elseif Resolvers.worldStateInstanceToUiMapID[uiMapID] then
 			return Resolvers.worldStateInstanceToUiMapID[uiMapID];
 		end
 	end
@@ -3520,7 +3588,7 @@ end
 -- limit in this file.
 function Resolvers.HasActiveWorldStateContext()
 	local ok, _, instanceType = pcall(GetInstanceInfo);
-	if ok and (instanceType == "pvp" or instanceType == "arena") then
+	if ok and not Private.IsSecret(instanceType) and (instanceType == "pvp" or instanceType == "arena") then
 		return true;
 	end
 	if type(GetNumWorldStateUI) == "function" then
@@ -3654,6 +3722,7 @@ local function ScheduleItemUseCriteriaRefresh()
 end
 
 local function RecordUsedItemID(itemID)
+	if Private.IsSecret(itemID) then return false; end
 	itemID = tonumber(itemID);
 	if not itemID or itemID == 0 or not GetItemUseCriteriaItems()[itemID] then
 		return false;
@@ -3766,11 +3835,11 @@ local function RecordPlayerDeath(instanceInfo)
 	end
 	if recentPlayerDamageValid then
 		deathContext.targetIsPlayer = true;
+		-- The combat log destination is the victim. Check the attacker's reaction instead.
 		deathContext.targetIsEnemy = recentPlayerDamage.sourceIsEnemy == true;
 		deathContext.sourceGUID = recentPlayerDamage.sourceGUID;
 		deathContext.sourceFlags = recentPlayerDamage.sourceFlags;
 		deathContext.destGUID = recentPlayerDamage.destGUID;
-		deathContext.destFlags = recentPlayerDamage.destFlags;
 	end
 
 	Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.DEATH, 0);
@@ -3816,7 +3885,13 @@ local function RecordPlayerDeath(instanceInfo)
 	-- Type 18 DIE_IN_INSTANCE_WITH_MAX_PLAYERS: only count inside party/raid instances.
 	if maxPlayers and maxPlayers > 0 and (instanceType == "party" or instanceType == "raid") then
 		Resolvers.IncrementCriteriaAssetProgress(CRITERIA_TYPE.DIE_IN_INSTANCE_WITH_MAX_PLAYERS, maxPlayers, 1, nil, characterName);
-		RecordCriteriaEvent(CRITERIA_TYPE.DIE_IN_INSTANCE_WITH_MAX_PLAYERS, maxPlayers, { mapID = instanceMapID, zoneAreaID = instanceMapID }, "death-instance-" .. tostring(maxPlayers));
+		-- A delayed death recap may arrive after leaving the instance.
+		RecordCriteriaEvent(CRITERIA_TYPE.DIE_IN_INSTANCE_WITH_MAX_PLAYERS, maxPlayers, {
+			mapID = instanceMapID,
+			zoneAreaID = instanceMapID,
+			maxPlayers = maxPlayers,
+			difficultyID = not Private.IsSecret(instanceInfo[3]) and tonumber(instanceInfo[3]) or nil,
+		}, "death-instance-" .. tostring(maxPlayers));
 	end
 
 	ScheduleItemUseCriteriaRefresh();
@@ -3826,35 +3901,50 @@ end
 local lastBattlegroundMapID = nil;
 local recentBattlegroundWinMapID = nil;
 
-local function RecordBattlegroundWin()
-	local _, instanceType, _, _, _, _, _, instanceMapID = GetInstanceInfo();
-	instanceMapID = not Private.IsSecret(instanceMapID) and tonumber(instanceMapID) or nil;
-	if instanceType ~= "pvp" or not instanceMapID or instanceMapID == 0 or lastBattlegroundMapID ~= instanceMapID then
+-- A score or status event may be the first readable update after entering the world.
+function Resolvers.GetBattlegroundScoreMap()
+	local instanceType, mapID = Resolvers.GetKnownInstance();
+	local waiting = Resolvers.pendingBattleInstance;
+	if instanceType and (Resolvers.pendingBattleEntry or (waiting and Resolvers.IsOtherBattleInstance(waiting))) then
+		Achievements.RecordBattlegroundParticipation(false, false, true);
+	end
+	if instanceType == "pvp" and lastBattlegroundMapID == mapID then return mapID; end
+end
+
+-- A replacement player may join long after the battle started.
+function Resolvers.HasCarriedBattleWinner(battleState, winner)
+	if battleState.carriedWinner == nil then return false; end
+	if battleState.enteredAt and battleState.startedAt and GetServerTime() - battleState.enteredAt >= 60 then return false; end
+	return Private.IsSecret(winner) or winner == battleState.carriedWinner;
+end
+
+local function RecordBattlegroundWin(matchComplete)
+	local instanceMapID = Resolvers.GetBattlegroundScoreMap();
+	if not instanceMapID then
 		return false;
 	end
 
 	local battleState = Resolvers.GetBattleState();
 	if tonumber(battleState.mapID) == instanceMapID then
-		battleState.startedAt = battleState.startedAt or Resolvers.GetBattleStartedAt();
+		Resolvers.UpdateBattleStart(battleState);
 		battleState.instance = battleState.instance or Resolvers.GetBattlefieldInstanceNumber();
 	end
 
+	if battleState.decided then return false; end
 	local winner = GetBattlefieldWinner();
-	if Private.IsSecret(winner) or winner == nil then
-		return false;
-	end
-	battleState.decided = true;
+	if matchComplete then battleState.carriedWinner, battleState.pendingResult = nil, nil; end
+	if Private.IsSecret(winner) then return false; end
+	if Resolvers.HasCarriedBattleWinner(battleState, winner) then return false; end
+	battleState.carriedWinner = nil;
+	if winner ~= 0 and winner ~= 1 and winner ~= 2 then return false; end
 
 	local playerFactionGroup = UnitFactionGroup("player");
-	-- GetBattlefieldWinner: 0 = Horde, 1 = Alliance.
-	local winnerFactionGroup;
-	if winner == 0 then
-		winnerFactionGroup = "Horde";
-	elseif winner == 1 then
-		winnerFactionGroup = "Alliance";
+	if Private.IsSecret(playerFactionGroup) or (playerFactionGroup ~= "Horde" and playerFactionGroup ~= "Alliance") then
+		return false;
 	end
-
-	if not winnerFactionGroup or winnerFactionGroup ~= playerFactionGroup then
+	battleState.decided, battleState.pendingResult = true, nil;
+	Resolvers.previousBattleResult = { mapID = instanceMapID, winner = winner, objectives = battleState.objectives };
+	if winner ~= (playerFactionGroup == "Horde" and 0 or 1) then
 		return false;
 	end
 
@@ -3961,7 +4051,11 @@ do
 		if Achievements.IS_FOREVER then
 			return Private.NormaliseForeverName(name);
 		end
-		name = Ambiguate(name, "none");
+		local base, realm = name:match("^([^%-]+)%-(.+)$");
+		if realm then
+			if Private.IsLocalRealm(realm) then return base; end
+			return base .. "-" .. realm:gsub("[%s%-]", "");
+		end
 		return name ~= "" and name or nil;
 	end
 
@@ -3970,9 +4064,9 @@ do
 		if type(a) ~= "string" or type(b) ~= "string" then
 			return false;
 		end
-		local pattern = Achievements.IS_FOREVER and "^(%S+)" or "^([^%-]+)";
-		local first = string.lower(a):match(pattern);
-		return first ~= nil and first == string.lower(b):match(pattern);
+		if not Achievements.IS_FOREVER then return string.lower(a) == string.lower(b); end
+		local first = string.lower(a):match("^(%S+)");
+		return first ~= nil and first == string.lower(b):match("^(%S+)");
 	end
 
 	-- Saved as well, so a reload during the duel keeps the opponent.
@@ -4016,7 +4110,13 @@ do
 		if UnitExists(unit) then
 			local isPlayer = UnitIsPlayer(unit);
 			if not Private.IsSecret(isPlayer) and isPlayer then
-				NoteDuelOpponent(Achievements.IS_FOREVER and Private.UnitFullName(unit) or (UnitName(unit)));
+				if Achievements.IS_FOREVER then
+					NoteDuelOpponent(Private.UnitFullName(unit));
+				else
+					local name, realm = UnitName(unit);
+					if Private.IsSecret(name) or Private.IsSecret(realm) or not name then return; end
+					NoteDuelOpponent(realm and realm ~= "" and name .. "-" .. realm or name);
+				end
 			end
 		elseif unit == target then
 			NoteDuelOpponent(target);
@@ -4097,29 +4197,81 @@ do
 	end
 end
 
-local function RecordBattlegroundParticipation(isReloadingUi, isInitialLogin)
-	local _, instanceType, _, _, _, _, _, instanceMapID = GetInstanceInfo();
-	if Private.IsSecret(instanceMapID) then
+local function RecordBattlegroundParticipation(isReloadingUi, isInitialLogin, retryInstance)
+	local instanceType, instanceMapID = Resolvers.GetKnownInstance();
+	if not instanceType then
+		Resolvers.pendingBattleEntry = Resolvers.pendingBattleEntry or { reload = isReloadingUi, login = isInitialLogin };
 		return false;
 	end
-	instanceMapID = tonumber(instanceMapID);
+	local pending = Resolvers.pendingBattleEntry;
+	Resolvers.pendingBattleEntry = nil;
+	if pending then
+		isReloadingUi, isInitialLogin = pending.reload, pending.login;
+	end
 
-	if instanceType ~= "pvp" or not instanceMapID or instanceMapID == 0 then
+	if instanceType ~= "pvp" then
 		if lastBattlegroundMapID then
+			if not (AchievementsCharacterDB.battleState and AchievementsCharacterDB.battleState.decided) then
+				Resolvers.previousBattleResult = nil;
+			end
 			Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.LEAVE_BATTLEGROUND, lastBattlegroundMapID);
 		end
 		lastBattlegroundMapID = nil;
 		recentBattlegroundWinMapID = nil;
+		Resolvers.pendingBattleEntryTime, Resolvers.pendingBattleInstance = nil, nil;
 		AchievementsCharacterDB.battleState = nil;
 		return false;
 	end
 
+	if Resolvers.previousBattleResult and Resolvers.previousBattleResult.mapID ~= instanceMapID then
+		Resolvers.previousBattleResult = nil;
+	end
 	-- A reload, a reconnect or a same-map loading screen stays in the same battle: failed attempts stay closed.
 	local battleState = Resolvers.GetBattleState();
+	-- The queue may keep the old instance number through the first score update.
+	local waiting = retryInstance and Resolvers.pendingBattleInstance;
+	Resolvers.pendingBattleInstance = nil;
+	local previous = waiting and waiting.instance or battleState.instance;
+	if previous and battleState.mapID == instanceMapID then
+		local instance = Resolvers.GetBattlefieldInstanceNumber();
+		if not instance or instance == previous then
+			Resolvers.pendingBattleInstance = waiting or { instance = battleState.instance, resume = isReloadingUi or isInitialLogin };
+		elseif waiting then
+			battleState.instance = waiting.instance;
+			if waiting.resume then
+				lastBattlegroundMapID, recentBattlegroundWinMapID, isInitialLogin = nil, nil, true;
+			end
+		end
+	end
+	local retryClock = pending and pending.clockMap == instanceMapID;
+	if not retryClock and (lastBattlegroundMapID == instanceMapID or (not lastBattlegroundMapID and isInitialLogin and not isReloadingUi))
+		and tonumber(battleState.mapID) == instanceMapID and battleState.startedAt and battleState.objectives
+		and not battleState.decided and battleState.carriedWinner == nil and not Resolvers.IsOtherBattleInstance(battleState)
+		and not Resolvers.GetBattleStartedAt() then
+		local winner = GetBattlefieldWinner();
+		if Private.IsSecret(winner) or winner == nil then
+			-- Wait one update for the clock before discarding the previous objectives.
+			Resolvers.pendingBattleEntry = { login = isInitialLogin, clockMap = instanceMapID };
+			return false;
+		end
+	end
 	if not lastBattlegroundMapID and (isReloadingUi or isInitialLogin) then
-		local sameBattle = isReloadingUi and tonumber(battleState.mapID) == instanceMapID or Resolvers.IsSameBattle(battleState, instanceMapID);
+		local winner = GetBattlefieldWinner();
+		local changedInstance = Resolvers.IsOtherBattleInstance(battleState);
+		local sameBattle = isReloadingUi and not changedInstance and tonumber(battleState.mapID) == instanceMapID
+			or Resolvers.IsSameBattle(battleState, instanceMapID);
+		if sameBattle and battleState.decided and not Private.IsSecret(winner) and winner ~= nil then
+			Resolvers.previousBattleResult = { mapID = instanceMapID, winner = winner, objectives = battleState.objectives };
+		end
 		if not sameBattle then
-			if not isReloadingUi then
+			if tonumber(battleState.mapID) ~= instanceMapID or Resolvers.IsNewBattle(battleState, instanceMapID) then
+				battleState.decided, battleState.winMapID, battleState.winAt, battleState.carriedWinner = nil, nil, nil, nil;
+			end
+			if changedInstance and not Private.IsSecret(winner) and winner ~= nil then
+				-- A reconnect needs a visible change before treating the winner as fresh.
+				battleState.carriedWinner, battleState.enteredAt = winner, nil;
+			end
+			if not isReloadingUi or changedInstance then
 				Resolvers.ResetBattleScopedCriteria(instanceMapID);
 			end
 			battleState.mapID, battleState.startedAt = instanceMapID, Resolvers.GetBattleStartedAt();
@@ -4127,27 +4279,34 @@ local function RecordBattlegroundParticipation(isReloadingUi, isInitialLogin)
 		battleState.instance = sameBattle and battleState.instance or Resolvers.GetBattlefieldInstanceNumber();
 		-- Back from a reconnect into another battle, or a 1.2.2 state with no read yet: the first read is the baseline.
 		if not sameBattle or battleState.objectivesFrom ~= nil then
+			battleState.pendingResult = nil;
 			battleState.objectives, battleState.objectivesCheckUntil, battleState.objectivesFrom = nil, nil, nil;
 		end
 		local dead = UnitIsDeadOrGhost("player");
 		Resolvers.ResumeBattleScopedCriteria(instanceMapID, sameBattle and battleState.open or nil, not isReloadingUi or Private.IsSecret(dead) or dead == true);
 		lastBattlegroundMapID = instanceMapID;
-		local winner = GetBattlefieldWinner();
-		if not Private.IsSecret(winner) and winner ~= nil then
+		if not (retryClock and sameBattle) and not Private.IsSecret(winner) and winner ~= nil and winner ~= battleState.carriedWinner then
 			recentBattlegroundWinMapID = instanceMapID;
 		end
 		return false;
 	end
 	if lastBattlegroundMapID == instanceMapID and not Resolvers.IsNewBattle(battleState, instanceMapID) then
+		if Resolvers.pendingBattleEntryTime then
+			Resolvers.UpdateBattleStart(battleState);
+			return false;
+		end
 		if not Resolvers.IsSameBattle(battleState, instanceMapID) then
 			local knownStart = tonumber(battleState.startedAt) ~= nil;
+			if retryClock then
+				local winner = GetBattlefieldWinner();
+				if not Private.IsSecret(winner) and winner ~= nil then recentBattlegroundWinMapID = instanceMapID; end
+			end
 			Resolvers.ResetBattleScopedCriteria(instanceMapID);
 			Resolvers.ResumeBattleScopedCriteria(instanceMapID, nil, true);
 			battleState.startedAt, battleState.instance = Resolvers.GetBattleStartedAt(), Resolvers.GetBattlefieldInstanceNumber();
-			Resolvers.ResetBattleObjectives(battleState);
-			-- With no earlier start the mismatch does not prove a new battle: the first read is the baseline.
-			if not knownStart then
-				battleState.objectives, battleState.objectivesCheckUntil = nil, nil;
+			battleState.objectives, battleState.objectivesCheckUntil = nil, nil;
+			if knownStart then
+				Resolvers.SeedFreshBattleObjectives(battleState, GetServerTime());
 			end
 		end
 		return false;
@@ -4155,9 +4314,19 @@ local function RecordBattlegroundParticipation(isReloadingUi, isInitialLogin)
 	if lastBattlegroundMapID then
 		Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.LEAVE_BATTLEGROUND, lastBattlegroundMapID);
 	end
-	recentBattlegroundWinMapID = nil;
-	AchievementsCharacterDB.battleState = { mapID = instanceMapID, startedAt = Resolvers.GetBattleStartedAt(), instance = Resolvers.GetBattlefieldInstanceNumber(), open = {} };
-	Resolvers.ResetBattleObjectives(AchievementsCharacterDB.battleState);
+	recentBattlegroundWinMapID, Resolvers.pendingBattleInstance = nil, nil;
+	battleState = { mapID = instanceMapID, instance = Resolvers.GetBattlefieldInstanceNumber(), open = {} };
+	AchievementsCharacterDB.battleState = battleState;
+	battleState.enteredAt = GetServerTime();
+	Resolvers.pendingBattleEntryTime = battleState.enteredAt;
+	Resolvers.UpdateBattleStart(battleState);
+	-- A winner already visible at entry can belong to the previous game, even after a reload.
+	local winner = GetBattlefieldWinner();
+	if not Private.IsSecret(winner) then
+		battleState.carriedWinner = winner;
+	end
+	-- An empty entry can be followed by the last result, even after a reload.
+	if battleState.carriedWinner == nil then battleState.pendingResult = Resolvers.previousBattleResult; end
 	Resolvers.ResetBattleScopedCriteria(instanceMapID);
 	Resolvers.RecordCriteriaStart(CRITERIA_START_EVENT.START_BATTLEGROUND, instanceMapID);
 	lastBattlegroundMapID = instanceMapID;
@@ -4214,8 +4383,11 @@ function Resolvers.ReadBattlefieldObjectives(mapID)
 		if Private.IsSecret(info) or type(info) ~= "table" or Private.IsSecret(info.stats) or type(info.stats) ~= "table" then
 			return nil;
 		end
+		if Private.IsSecret(info.guid) or (info.guid ~= nil and info.guid ~= guid) then
+			return nil;
+		end
 		for _, stat in ipairs(info.stats) do
-			local asset = type(stat) == "table" and Resolvers.GetBattlefieldObjectiveAsset(mapID, stat.pvpStatID, stat.iconName, stat.name);
+			local asset = not Private.IsSecret(stat) and type(stat) == "table" and Resolvers.GetBattlefieldObjectiveAsset(mapID, stat.pvpStatID, stat.iconName, stat.name);
 			if asset then
 				local value = stat.pvpStatValue;
 				values[asset] = values[asset] == nil and (not Private.IsSecret(value) and type(value) == "number" and value or true) or false;
@@ -4232,7 +4404,7 @@ function Resolvers.ReadBattlefieldObjectives(mapID)
 		local asset = Resolvers.GetBattlefieldObjectiveAsset(mapID, nil, icon, text);
 		if asset then
 			local value = GetBattlefieldStatData(row, column);
-			values[asset] = values[asset] == nil and (type(value) == "number" and value or true) or false;
+			values[asset] = values[asset] == nil and (not Private.IsSecret(value) and type(value) == "number" and value or true) or false;
 		end
 	end
 	return Resolvers.DropSharedObjectiveAssets(values);
@@ -4248,18 +4420,41 @@ function Resolvers.DropSharedObjectiveAssets(values)
 	return next(values) and values or nil;
 end
 
--- Scoreboard columns are per-battle totals: count only the rise since the saved last value.
-function Resolvers.RecordBattlefieldObjectives()
-	local _, instanceType, _, _, _, _, _, instanceMapID = GetInstanceInfo();
-	if Private.IsSecret(instanceMapID) then
+-- A requeue can show an empty status, then replay the previous final scoreboard.
+function Resolvers.RepeatedBattleScore(battle, values)
+	local previous = battle.pendingResult or Resolvers.previousBattleResult;
+	if not previous or not previous.objectives or not values or previous.mapID ~= battle.mapID or battle.decided or not battle.enteredAt
+		or GetServerTime() - battle.enteredAt >= 60 or (battle.startedAt and battle.enteredAt - battle.startedAt >= 60) then
 		return false;
 	end
-	instanceMapID = tonumber(instanceMapID);
+	local winner = GetBattlefieldWinner();
+	if Private.IsSecret(winner) then winner = previous.winner; end
+	if winner == nil and battle.startedAt then return false; end
+	if winner ~= nil and winner ~= previous.winner then return false; end
+	local matched;
+	for asset, value in pairs(values) do
+		if previous.objectives[asset] ~= value then return false; end
+		if value > 0 or (battle.pendingResult and winner ~= nil) then matched = true; end
+	end
+	if not matched then return false; end
+	battle.carriedWinner = winner;
+	return true;
+end
+
+-- Scoreboard columns are per-battle totals: count only the rise since the saved last value.
+function Resolvers.RecordBattlefieldObjectives(matchComplete)
+	local instanceMapID = Resolvers.GetBattlegroundScoreMap();
 	local battleState = AchievementsCharacterDB and AchievementsCharacterDB.battleState;
-	if instanceType ~= "pvp" or not instanceMapID or instanceMapID ~= lastBattlegroundMapID or type(battleState) ~= "table" or tonumber(battleState.mapID) ~= instanceMapID then
+	if not instanceMapID or type(battleState) ~= "table" or tonumber(battleState.mapID) ~= instanceMapID then
+		return false;
+	end
+	Resolvers.UpdateBattleStart(battleState);
+	-- An old scoreboard must not set the baseline for a game already in progress.
+	if not matchComplete and battleState.carriedWinner ~= nil and Resolvers.HasCarriedBattleWinner(battleState, GetBattlefieldWinner()) then
 		return false;
 	end
 	local ok, values = pcall(Resolvers.ReadBattlefieldObjectives, instanceMapID);
+	if not matchComplete and ok and Resolvers.RepeatedBattleScore(battleState, values) then return false; end
 	if not ok or type(values) ~= "table" then
 		return false;
 	end
@@ -4282,9 +4477,12 @@ function Resolvers.RecordBattlefieldObjectives()
 	end
 	local recorded = false;
 	for asset, value in pairs(values) do
-		local last = tonumber(seen[asset]) or 0;
-		if value > last then
+		-- A partial scoreboard can hide individual columns until after the first read.
+		local last = tonumber(seen[asset]);
+		if last == nil or value >= last then
 			seen[asset] = value;
+		end
+		if last and value > last then
 			recorded = RecordCriteriaEvent(CRITERIA_TYPE.WORLD_STATE_UI_VALUE_MODIFIED, asset, { mapID = instanceMapID, zoneAreaID = instanceMapID, sourceRaceID = GetPlayerRaceID() }, nil, value - last) or recorded;
 		end
 	end
@@ -4294,8 +4492,8 @@ end
 function Resolvers.RequestBattlefieldObjectiveScore()
 	Private.state = Private.state or {};
 	local request = rawget(_G, "RequestBattlefieldScoreData");
-	local _, instanceType, _, _, _, _, _, instanceMapID = GetInstanceInfo();
-	if Private.state.objectiveScoreRequestPending or type(request) ~= "function" or instanceType ~= "pvp" or Private.IsSecret(instanceMapID) or not Resolvers.battlefieldObjectiveColumns[tonumber(instanceMapID) or 0] then
+	local instanceType, instanceMapID = Resolvers.GetKnownInstance();
+	if Private.state.objectiveScoreRequestPending or type(request) ~= "function" or instanceType ~= "pvp" or not Resolvers.battlefieldObjectiveColumns[instanceMapID] then
 		return false;
 	end
 	Private.state.objectiveScoreRequestPending = true;
@@ -4307,24 +4505,16 @@ function Resolvers.RequestBattlefieldObjectiveScore()
 end
 
 function Resolvers.GetActiveArenaContext()
-	local _, instanceType, _, _, _, _, _, instanceMapID = GetInstanceInfo();
-	instanceMapID = tonumber(instanceMapID);
-	local activeArena = instanceType == "arena";
-	if not activeArena then
-		local _, isArena = IsActiveBattlefieldArena();
-		activeArena = isArena == true;
-	end
-	if not activeArena or not instanceMapID or instanceMapID == 0 then
-		return nil;
-	end
+	local instanceType, instanceMapID = Resolvers.GetKnownInstance();
+	if instanceType ~= "arena" then return nil, instanceType; end
 
-	local teamSize;
-	local registeredMatch;
+	local teamSize, registeredMatch;
 	for i = 1, GetMaxBattlefieldID() do
-		local status, _, _, _, _, statusTeamSize, statusRegisteredMatch = GetBattlefieldStatus(i);
-		if status == "active" then
-			teamSize = tonumber(statusTeamSize) or teamSize;
-			registeredMatch = statusRegisteredMatch == true or registeredMatch;
+		local status, _, _, _, _, size, rated = GetBattlefieldStatus(i);
+		if not Private.IsSecret(status) and status == "active" then
+			if not Private.IsSecret(size) and (size == 2 or size == 3 or size == 5) then teamSize = size; end
+			if not Private.IsSecret(rated) and type(rated) == "boolean" then registeredMatch = rated; end
+			break;
 		end
 	end
 
@@ -4334,7 +4524,6 @@ function Resolvers.GetActiveArenaContext()
 		arenaTeamSize = teamSize,
 		rated = registeredMatch,
 		sourceRaceID = GetPlayerRaceID and GetPlayerRaceID() or nil,
-		arenaRating = teamSize and Resolvers.GetArenaRating(teamSize, true) or nil,
 	};
 end
 
@@ -4361,9 +4550,11 @@ end
 
 -- Nil when a namesake makes your row ambiguous. Forever: GUID or full name first; a bare first name only when no row has a surname.
 function Resolvers.GetOwnBattlefieldScoreIndex()
+	local rows = GetNumBattlefieldScores();
+	if Private.IsSecret(rows) or type(rows) ~= "number" then return nil; end
 	if not Achievements.IS_FOREVER then
 		local own;
-		for i = 1, GetNumBattlefieldScores() do
+		for i = 1, rows do
 			if Private.IsSelfName((Resolvers.GetBattlefieldScoreRow(i))) then
 				if own then
 					return nil;
@@ -4374,54 +4565,54 @@ function Resolvers.GetOwnBattlefieldScoreIndex()
 		return own;
 	end
 	local playerGUID = UnitGUID("player");
-	if Private.IsSecret(playerGUID) then
+	if Private.IsSecret(playerGUID) or type(playerGUID) ~= "string" or playerGUID == "" then
 		playerGUID = nil;
 	end
-	local bareIndex, bareCount, surnamed = nil, 0, false;
-	for i = 1, GetNumBattlefieldScores() do
+	local namedIndex, namedCount, bareIndex, bareCount, surnamed = nil, 0, nil, 0, false;
+	for i = 1, rows do
 		local rawName, _, _, guid = Resolvers.GetBattlefieldScoreRow(i);
 		if playerGUID and guid == playerGUID then
 			return i;
 		end
 		local name = Private.NormaliseForeverName(rawName);
 		if name then
-			if Private.IsSelfName(name) then
-				return i;
-			end
 			surnamed = surnamed or name:find(" ", 1, true) ~= nil;
-			if Private.IsSelfName(name, true) then
-				bareIndex, bareCount = i, bareCount + 1;
+			local eligible = not playerGUID or not guid;
+			if Private.IsSelfName(name) then
+				namedIndex, namedCount = eligible and i or nil, namedCount + 1;
+			elseif Private.IsSelfName(name, true) then
+				bareIndex, bareCount = eligible and i or nil, bareCount + 1;
 			end
 		end
 	end
+	if namedCount == 1 then return namedIndex; end
 	return not surnamed and bareCount == 1 and bareIndex or nil;
 end
 
 function Resolvers.GetPlayerBattlefieldFaction()
 	local index = Resolvers.GetOwnBattlefieldScoreIndex();
-	return index and tonumber((select(3, Resolvers.GetBattlefieldScoreRow(index)))) or nil;
+	local faction = index and select(3, Resolvers.GetBattlefieldScoreRow(index));
+	return not Private.IsSecret(faction) and tonumber(faction) or nil;
 end
 
 function Resolvers.PlayerIsOnlyLivingArenaScore()
 	local ownIndex = Resolvers.GetOwnBattlefieldScoreIndex();
-	if not ownIndex then
+	local rows = GetNumBattlefieldScores();
+	if not ownIndex or Private.IsSecret(rows) or rows ~= 10 then
 		return false;
 	end
-	local aliveCount, playerAlive = 0, false;
-	for i = 1, GetNumBattlefieldScores() do
-		local name, deaths = Resolvers.GetBattlefieldScoreRow(i);
-		if not Private.IsSecret(name) and type(name) == "string" and name ~= "" then
-			local deathCount = tonumber(deaths);
-			if deathCount == nil then
-				return false;
-			end
-			if deathCount == 0 then
-				aliveCount = aliveCount + 1;
-				playerAlive = playerAlive or i == ownIndex;
-			end
+	local teams, seen = { [0] = 0, [1] = 0 }, {};
+	for i = 1, 10 do
+		local name, deaths, faction = Resolvers.GetBattlefieldScoreRow(i);
+		if Private.IsSecret(name) or type(name) ~= "string" or name == "" or seen[name]
+			or Private.IsSecret(deaths) or type(deaths) ~= "number" or deaths < 0 or (deaths == 0) ~= (i == ownIndex)
+			or Private.IsSecret(faction) or not teams[faction] then
+			return false;
 		end
+		seen[name] = true;
+		teams[faction] = teams[faction] + 1;
 	end
-	return playerAlive and aliveCount == 1;
+	return teams[0] == 5 and teams[1] == 5;
 end
 
 function Resolvers.RecordLastManStanding(ctx)
@@ -4434,54 +4625,116 @@ function Resolvers.RecordLastManStanding(ctx)
 	return Achievements.markAchievementComplete and Achievements.markAchievementComplete(409, true) == true;
 end
 
-function Resolvers.RecordArenaParticipation()
-	local ctx = Resolvers.GetActiveArenaContext();
-	Private.state = Private.state or {};
+-- The bracket may be missing on entry, and the queue row can disappear before the final score.
+function Resolvers.UpdateArenaBracket(state, ctx)
+	if ctx.rated ~= nil then state.rated = ctx.rated; end
+	state.arenaTeamSize = ctx.arenaTeamSize or state.arenaTeamSize;
+	ctx.arenaTeamSize, ctx.rated = state.arenaTeamSize, state.rated;
+	if state.pendingBracket and ctx.arenaTeamSize then
+		state.pendingBracket = nil;
+		return RecordCriteriaEvent(CRITERIA_TYPE.PARTICIPATE_IN_ARENA, ctx.mapID, ctx);
+	end
+	return false;
+end
+
+function Resolvers.RecordArenaParticipation(isReloadingUi, isInitialLogin)
+	local ctx, otherZone = Resolvers.GetActiveArenaContext();
 	if not ctx then
-		Private.state.lastArenaMapID = nil;
+		-- Status updates can arrive mid-transfer. Only a world entry confirms departure.
+		if isReloadingUi ~= nil and otherZone then
+			AchievementsCharacterDB.arenaState = nil;
+			Resolvers.pendingArenaLogin = nil;
+		elseif isReloadingUi or isInitialLogin then
+			Resolvers.pendingArenaLogin = true;
+		end
 		return false;
 	end
 
-	if Private.state.lastArenaMapID == ctx.mapID then
+	local resume = isReloadingUi or isInitialLogin or Resolvers.pendingArenaLogin;
+	Resolvers.pendingArenaLogin = nil;
+	local state = AchievementsCharacterDB.arenaState;
+	if type(state) == "table" and state.mapID == ctx.mapID and not Resolvers.IsNewBattle(state, ctx.mapID) then
+		state.instance = state.instance or Resolvers.GetBattlefieldInstanceNumber();
+		state.startedAt = state.startedAt or Resolvers.GetBattleStartedAt();
+		return Resolvers.UpdateArenaBracket(state, ctx);
+	end
+	state = { mapID = ctx.mapID, instance = Resolvers.GetBattlefieldInstanceNumber(), startedAt = Resolvers.GetBattleStartedAt(), enteredAt = GetServerTime() };
+	AchievementsCharacterDB.arenaState = state;
+	local winner = GetBattlefieldWinner();
+	if resume then
+		state.decided = not Private.IsSecret(winner) and winner ~= nil;
+		Resolvers.UpdateArenaBracket(state, ctx);
 		return false;
 	end
-	Private.state.lastArenaMapID = ctx.mapID;
 
-	local recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.PARTICIPATE_IN_ARENA, ctx.mapID, 1, ctx, "participate-arena-" .. tostring(ctx.mapID));
-	if recorded then
-		ScheduleItemUseCriteriaRefresh();
-	end
-	return recorded;
+	if not Private.IsSecret(winner) then state.carriedWinner = winner; end
+	Resolvers.IncrementCriteriaAssetProgress(CRITERIA_TYPE.PARTICIPATE_IN_ARENA, ctx.mapID, 1, nil, GetProgressCharacterName());
+	state.pendingBracket = true;
+	Resolvers.UpdateArenaBracket(state, ctx);
+	ScheduleItemUseCriteriaRefresh();
+	return true;
 end
 
 function Resolvers.RecordArenaWin()
+	local state = AchievementsCharacterDB.arenaState;
+	if type(state) ~= "table" or (state.decided and state.pendingResult == nil and not state.checkSurvivors) then return false; end
 	local ctx = Resolvers.GetActiveArenaContext();
-	if not ctx then
+	if not ctx or ctx.mapID ~= state.mapID or Resolvers.IsOtherBattleInstance(state) then
 		return false;
 	end
-
+	Resolvers.UpdateArenaBracket(state, ctx);
 	local winner = GetBattlefieldWinner();
-	if winner == nil then
-		return false;
-	end
+	if Private.IsSecret(winner) or Resolvers.HasCarriedBattleWinner(state, winner) then return false; end
+	state.carriedWinner = nil;
+	if winner ~= 0 and winner ~= 1 and winner ~= 2 then return false; end
 
 	local playerFaction = Resolvers.GetPlayerBattlefieldFaction();
-	if playerFaction == nil then
+	if playerFaction ~= 0 and playerFaction ~= 1 then
 		return false;
 	end
 
-	if tonumber(winner) ~= playerFaction then
+	-- The full roster can arrive after the winner.
+	if state.checkSurvivors then
+		if tonumber(winner) == playerFaction and Resolvers.RecordLastManStanding(ctx) then
+			state.checkSurvivors = nil;
+			return true;
+		end
+		return false;
+	end
+
+	-- Credit the known result now and retry only the missing queue details.
+	local won = winner == playerFaction;
+	local pending = state.pendingResult;
+	if pending and pending.won ~= won then return false; end
+	if ctx.rated == nil or (won and not ctx.arenaTeamSize) then
+		pending = pending or { won = won, credited = {} };
+		state.pendingResult = pending;
+	else
+		state.pendingResult = nil;
+	end
+	local firstResult = not state.decided;
+	state.decided = true;
+	if not won then
 		if ctx.rated then
 			Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.LOSE_RANKED_ARENA_MATCH, 0);
 		end
 		return false;
 	end
 
-	local recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.WIN_ARENA, ctx.mapID, 1, ctx, "win-arena-" .. tostring(ctx.mapID));
+	ctx.creditedCriteria = pending and pending.credited;
+	local recorded = firstResult and Resolvers.IncrementCriteriaAssetProgress(CRITERIA_TYPE.WIN_ARENA, ctx.mapID, 1, nil, GetProgressCharacterName());
+	recorded = RecordCriteriaEvent(CRITERIA_TYPE.WIN_ARENA, ctx.mapID, ctx) or recorded;
 	if ctx.rated then
+		ctx.arenaRating = Resolvers.GetArenaRating(ctx.arenaTeamSize, true, true);
 		Resolvers.RecordCriteriaStart(CRITERIA_START_EVENT.WIN_RANKED_ARENA_MATCH, 0);
-		recorded = Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.WIN_RANKED_ARENA_MATCH, 0, 1, ctx, "win-ranked-arena") or recorded;
-		recorded = Resolvers.RecordLastManStanding(ctx) or recorded;
+		if not pending or not pending.ranked then
+			recorded = Resolvers.IncrementCriteriaAssetProgress(CRITERIA_TYPE.WIN_RANKED_ARENA_MATCH, 0, 1, nil, GetProgressCharacterName()) or recorded;
+			if pending then pending.ranked = true; end
+		end
+		recorded = RecordCriteriaEvent(CRITERIA_TYPE.WIN_RANKED_ARENA_MATCH, 0, ctx) or recorded;
+		if ctx.arenaTeamSize == 5 then
+			state.checkSurvivors = not Resolvers.RecordLastManStanding(ctx);
+		end
 	end
 	if recorded then
 		ScheduleItemUseCriteriaRefresh();
@@ -4503,22 +4756,33 @@ function Resolvers.RecordQuestAccepted(questID)
 	return recorded;
 end
 
+do
 local function NextDailyReset(now)
 	local seconds = C_DateAndTime and C_DateAndTime.GetSecondsUntilDailyReset and C_DateAndTime.GetSecondsUntilDailyReset();
 	return not Private.IsSecret(seconds) and type(seconds) == "number" and seconds > 0 and now + seconds or nil;
 end
 
-local function ExpireMissedDailyStreak()
-	local db = AchievementsCharacterDB;
-	local seen = db.dailyQuestTurnIns;
-	if not db.dailyQuestStreakLastDay or type(seen) ~= "table" then return false; end
-	local previous = seen.resetAt or (type(seen.startedAt) == "number" and seen.startedAt + 86400);
-	local now = GetServerTime();
-	if type(previous) ~= "number" or now < previous then return false; end
-	-- One reset opens the next day. Two resets mean a missed day, including across clock changes.
-	local upcoming = NextDailyReset(now);
-	if (upcoming and upcoming - previous < 36 * 3600) or (not upcoming and now - previous < 25 * 3600) then return false; end
+-- Count at most two boundaries: the next server day and the first missed day.
+local function DailyResetsSince(period, now, upcoming)
+	if type(period) ~= "table" then return 0; end
+	if type(period.resetAt) == "number" then
+		local previous = period.resetAt;
+		if now < previous then return 0; end
+		if upcoming then return upcoming - previous < 36 * 3600 and 1 or 2; end
+		return now - previous < 25 * 3600 and 1 or 2;
+	end
+	if type(period.startedAt) ~= "number" then return 0; end
+	-- Project the recovered reset backwards instead of assuming a full day after turn-in.
+	local elapsed = (upcoming or now) - period.startedAt;
+	local dayLength = upcoming and upcoming - now > 86400 and 25 * 3600 or 86400;
+	if elapsed <= dayLength then return period.cleared and 1 or 0; end
+	if upcoming then return elapsed <= dayLength + 86400 and 1 or 2; end
+	return elapsed < 49 * 3600 and 1 or 2;
+end
 
+local function ExpireMissedDailyStreak(now, upcoming)
+	local db = AchievementsCharacterDB;
+	if not db.dailyQuestStreakLastDay or DailyResetsSince(db.dailyQuestTurnIns, now, upcoming) < 2 then return false; end
 	db.dailyQuestStreakLastDay = nil;
 	local changed = false;
 	for _, criteria in ipairs(Resolvers.GetRecordableCriteriaByFailEvent(CRITERIA_FAIL_EVENT.DAILY_QUEST_STREAK_EXPIRED)) do
@@ -4529,20 +4793,28 @@ local function ExpireMissedDailyStreak()
 	return changed;
 end
 
+-- Today's counter overlaps witnessed turn-ins. Bank its lower bound only at a reset.
+local function CloseDailyCount(now, upcoming, cleared)
+	local db = AchievementsCharacterDB;
+	local count = tonumber(db.dailyQuestsCompletedLastSeen) or 0;
+	if count <= 0 or (not cleared and DailyResetsSince(db.dailyQuestCountPeriod, now, upcoming) == 0) then return false; end
+	db.dailyQuestsCompletedLastSeen, db.dailyQuestCountPeriod = 0, nil;
+	local raised = Resolvers.SetCriteriaAssetProgressMax(CRITERIA_TYPE.DAILY_QUESTS_COMPLETED, 0, count);
+	return Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.DAILY_QUESTS_CLEARED, 0) or raised;
+end
+
 local function NewDailyTurnIn(questID)
 	local db = AchievementsCharacterDB;
 	local now = GetServerTime();
+	local upcoming = NextDailyReset(now);
+	CloseDailyCount(now, upcoming);
 	local seen = db.dailyQuestTurnIns;
-	if type(seen) ~= "table" or type(seen.resetAt) ~= "number" or now >= seen.resetAt then
-		ExpireMissedDailyStreak();
-		local resetAt = NextDailyReset(now);
-		-- A temporarily missing reset timer must not disable deduplication through a reload.
-		if type(seen) ~= "table" or seen.resetAt or type(seen.startedAt) ~= "number" or (resetAt or now) - seen.startedAt > 86400 then
-			seen = { startedAt = now };
-			db.dailyQuestTurnIns = seen;
-		end
-		seen.resetAt = resetAt;
+	if type(seen) ~= "table" or (not seen.startedAt and not seen.resetAt) or DailyResetsSince(seen, now, upcoming) > 0 then
+		ExpireMissedDailyStreak(now, upcoming);
+		seen = { startedAt = now };
+		db.dailyQuestTurnIns = seen;
 	end
+	seen.resetAt = seen.resetAt or upcoming;
 	if seen[questID] then return false; end
 	seen[questID] = true;
 	return true;
@@ -4597,22 +4869,41 @@ end
 
 function Resolvers.RecordDailyQuestResetCheck()
 	AchievementsCharacterDB = AchievementsCharacterDB or {};
-	local expired = ExpireMissedDailyStreak();
-	local currentCount = DailyQuestCount();
-	if not currentCount then return expired; end
-	AchievementsCharacterDB.dailyQuestsCompletedLastSeen = AchievementsCharacterDB.dailyQuestsCompletedLastSeen or currentCount;
-	local previousCount = AchievementsCharacterDB.dailyQuestsCompletedLastSeen or 0;
-	AchievementsCharacterDB.dailyQuestsCompletedLastSeen = currentCount;
-
-	if previousCount > 0 and currentCount == 0 then
-		local seen = AchievementsCharacterDB.dailyQuestTurnIns;
-		-- Keep the observed reset so we can detect a later missed day even after a reload.
-		if type(seen) == "table" and not seen.resetAt then seen.resetAt = GetServerTime(); end
-		local raised = Resolvers.SetCriteriaAssetProgressMax(CRITERIA_TYPE.DAILY_QUESTS_COMPLETED, 0, previousCount);
-		return Resolvers.RecordCriteriaFail(CRITERIA_FAIL_EVENT.DAILY_QUESTS_CLEARED, 0) or raised or expired;
+	local now = GetServerTime();
+	local upcoming = NextDailyReset(now);
+	local changed = ExpireMissedDailyStreak(now, upcoming);
+	-- Attempts are session-only. Resume a saved streak without starting a new day.
+	if AchievementsCharacterDB.dailyQuestStreakLastDay then
+		for _, criteria in ipairs(Resolvers.GetCriteriaByStartEvent(CRITERIA_START_EVENT.COMPLETE_DAILY_QUEST)) do
+			if criteria.type == CRITERIA_TYPE.COMPLETE_ANY_DAILY_QUEST_PER_DAY and (tonumber(criteria.startTimer) or 0) == 0
+				and not Resolvers.CriteriaAttemptActive(criteria) then
+				changed = Resolvers.StartCriteriaAttempt(criteria, true) or changed;
+			end
+		end
 	end
+	local db = AchievementsCharacterDB;
+	local currentCount = DailyQuestCount();
+	local cleared = currentCount == 0 and (tonumber(db.dailyQuestsCompletedLastSeen) or 0) > 0;
+	changed = CloseDailyCount(now, upcoming, cleared) or changed;
+	local seen = db.dailyQuestTurnIns;
+	if type(seen) == "table" and not seen.resetAt then
+		-- Seeing a zero proves a reset, but the observation time need not be the reset time.
+		if cleared then
+			seen.cleared = true;
+		elseif DailyResetsSince(seen, now, upcoming) == 0 then
+			seen.resetAt = upcoming;
+		end
+	end
+	if currentCount and currentCount > 0 then
+		db.dailyQuestCountPeriod = db.dailyQuestCountPeriod or { startedAt = now };
+		db.dailyQuestsCompletedLastSeen = math.max(tonumber(db.dailyQuestsCompletedLastSeen) or 0, currentCount);
+	end
+	local period = db.dailyQuestCountPeriod;
+	if period then period.resetAt = period.resetAt or upcoming; end
 
-	return expired;
+	return changed;
+end
+
 end
 
 -- Player auras as of the last UNIT_AURA; the bootstrap drops it on every player UNIT_AURA.
@@ -5297,39 +5588,28 @@ function Resolvers.RecordCurrencyScan()
 	return recorded;
 end
 
-function Resolvers.GetArenaRating(teamSize, personal)
-	teamSize = tonumber(teamSize);
-	if not teamSize or teamSize == 0 then
-		return nil;
-	end
-
-	if GetPersonalRatedInfo then
-		local bracket = teamSize == 2 and 1 or teamSize == 3 and 2 or teamSize == 5 and 3 or nil;
-		if bracket then
-			local ok, rating, seasonBest = pcall(GetPersonalRatedInfo, bracket);
-			if ok then
-				return tonumber(seasonBest) or tonumber(rating);
+function Resolvers.GetArenaRating(teamSize, personal, current)
+	if Private.IsSecret(teamSize) or (teamSize ~= 2 and teamSize ~= 3 and teamSize ~= 5) then return nil; end
+	local usesTeams = Resolvers.CurrentArenaSeasonUsesTeams();
+	if usesTeams and GetArenaTeam then
+		for i = 1, MAX_ARENA_TEAMS or 3 do
+			local _, size, rating, _, _, _, _, _, _, _, playerRating = GetArenaTeam(i);
+			if not Private.IsSecret(size) and size == teamSize then
+				-- The tenth return is the team's rank. The eleventh is the player's rating.
+				if personal then rating = playerRating; end
+				return not Private.IsSecret(rating) and tonumber(rating) or nil;
 			end
 		end
-	end
-
-	if type(GetArenaTeam) ~= "function" then
-		return nil;
-	end
-
-	local maxTeams = MAX_ARENA_TEAMS or 3;
-	for teamIndex = 1, maxTeams do
-		local values = { GetArenaTeam(teamIndex) };
-		local size = tonumber(values[2]);
-		if size == teamSize then
-			if personal then
-				return tonumber(values[10]) or tonumber(values[9]) or tonumber(values[3]);
-			end
-			return tonumber(values[3]);
+	elseif usesTeams == false and personal and GetPersonalRatedInfo then
+		local index = teamSize == 2 and 1 or teamSize == 3 and 2 or 3;
+		local rating, best, _, _, _, _, _, _, _, _, _, size = GetPersonalRatedInfo(index);
+		if Private.IsSecret(size) or size ~= teamSize then return nil; end
+		rating = not Private.IsSecret(rating) and tonumber(rating) or nil;
+		if not current and not Private.IsSecret(best) and type(best) == "number" then
+			return math.max(best, rating or 0);
 		end
+		return rating;
 	end
-
-	return nil;
 end
 
 Resolvers.timeEventArenaSeasonStarts = Resolvers.timeEventArenaSeasonStarts or {
@@ -5355,7 +5635,7 @@ function Resolvers.GetCurrentArenaSeason(ctx)
 
 	if GetCurrentArenaSeason then
 		local ok, season = pcall(GetCurrentArenaSeason);
-		if ok then
+		if ok and not Private.IsSecret(season) then
 			return tonumber(season);
 		end
 	end
@@ -5370,7 +5650,7 @@ function Resolvers.IsArenaSeasonActive(ctx)
 
 	if IsArenaSeasonActive then
 		local ok, active = pcall(IsArenaSeasonActive);
-		if ok then
+		if ok and not Private.IsSecret(active) then
 			return active == true;
 		end
 	end
@@ -5379,12 +5659,11 @@ function Resolvers.IsArenaSeasonActive(ctx)
 end
 
 function Resolvers.CurrentArenaSeasonUsesTeams()
-	local ok, usesTeams = pcall(GetCurrentArenaSeasonUsesTeams);
-	if ok then
-		return usesTeams == true;
+	if not GetCurrentArenaSeasonUsesTeams then return nil; end
+	local usesTeams = GetCurrentArenaSeasonUsesTeams();
+	if not Private.IsSecret(usesTeams) and type(usesTeams) == "boolean" then
+		return usesTeams;
 	end
-
-	return nil;
 end
 
 function Resolvers.EvaluateKnownTimeEventPassed(ctx, asset)
@@ -5424,6 +5703,7 @@ function Resolvers.ResolveArenaRating(context, personal)
 		return ResolveSavedProgress(context);
 	end
 
+	if not EvaluateCriteriaModifier(criteria) then return ResolveSavedProgress(context); end
 	local rating = Resolvers.GetArenaRating(criteria.asset, personal);
 	if not rating then
 		return ResolveSavedProgress(context);
@@ -5523,14 +5803,34 @@ function Resolvers.BuildLootItemContext(itemLink)
 	local itemID = ExtractItemIDFromLink(itemLink);
 	local itemRecord = itemID and ITEM_DATA[itemID] or nil;
 	local _, _, itemQuality, itemLevel = API.GetItemInfo(itemLink);
+	local hidden = Private.IsSecret(itemQuality) or Private.IsSecret(itemLevel);
+	if Private.IsSecret(itemQuality) then
+		itemQuality = nil;
+	elseif not itemQuality and itemRecord then
+		itemQuality = itemRecord.quality;
+	end
+	if Private.IsSecret(itemLevel) then itemLevel = nil; end
 	return {
 		itemLink = itemLink,
+		itemDataHidden = hidden,
 		itemID = itemID,
 		itemClass = itemRecord and itemRecord.class,
 		itemSubclass = itemRecord and itemRecord.subclass,
-		itemQuality = itemQuality or (itemRecord and itemRecord.quality),
+		itemQuality = itemQuality,
 		itemLevel = itemLevel,
 	};
+end
+
+function Resolvers.WhenLootItemLoads(ctx, callback)
+	if ctx.itemDataHidden or not ctx.itemID or ctx.itemID <= 0 then return; end
+	local function retry()
+		callback(Resolvers.BuildLootItemContext(ctx.itemLink));
+	end
+	if Item and Item.CreateFromItemID then
+		Item:CreateFromItemID(ctx.itemID):ContinueOnItemLoad(retry);
+	else
+		C_Timer.After(1, retry);
+	end
 end
 
 -- One loot window is one catch or disenchant; LOOT_READY and LOOT_OPENED both fire for it, LOOT_CLOSED ends it.
@@ -5548,7 +5848,10 @@ function Resolvers.RecordLootWindowCriteria(event)
 	end
 	local isFishing = IsFishingLoot and IsFishingLoot();
 	local fishing = not Private.IsSecret(isFishing) and (isFishing == true or isFishing == 1);
-	if not fishing and event ~= "LOOT_OPENED" then
+	local disenchantAt = state.lastDisenchantCastAt;
+	local disenchant = disenchantAt and disenchantAt ~= state.lastDisenchantAcquisitionAt and Resolvers.GetNow() - disenchantAt <= 10;
+	-- Fast loot can clear every slot before LOOT_OPENED.
+	if not fishing and not disenchant and event ~= "LOOT_OPENED" then
 		return false;
 	end
 	state.lootWindowCounted = true;
@@ -5574,12 +5877,11 @@ function Resolvers.RecordLootWindowCriteria(event)
 		end
 	end
 
-	local disenchantAt = state.lastDisenchantCastAt;
 	if fishing then
 		if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION, 3, 1, lootContexts[1] or {}, "loot-fishing-" .. tostring(state.lootWindowSerial)) then
 			refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION);
 		end
-	elseif disenchantAt and disenchantAt ~= state.lastDisenchantAcquisitionAt and Resolvers.GetNow() - disenchantAt <= 10 then
+	elseif disenchant then
 		state.lastDisenchantAcquisitionAt = disenchantAt;
 		if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION, 4, 1, lootContexts[1] or {}, "loot-disenchant-" .. tostring(disenchantAt)) then
 			refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.GET_LOOT_BY_ACQUISITION);
@@ -5666,10 +5968,10 @@ function Resolvers.GetLootRollPatterns()
 	end
 
 	local patterns = {};
-	local function add(formatText, criteriaType, rolesByArgument, selfRoll)
+	local function add(formatText, criteriaType, rolesByArgument, selfRoll, won)
 		local pattern, captureRoles = Resolvers.BuildChatFormatPattern(formatText, rolesByArgument);
 		if pattern then
-			patterns[#patterns + 1] = { pattern = pattern, captureRoles = captureRoles, criteriaType = criteriaType, selfRoll = selfRoll == true };
+			patterns[#patterns + 1] = { pattern = pattern, captureRoles = captureRoles, criteriaType = criteriaType, selfRoll = selfRoll == true, won = won };
 		end
 	end
 
@@ -5680,6 +5982,14 @@ function Resolvers.GetLootRollPatterns()
 	add(_G.LOOT_ROLL_ROLLED_GREED_SELF, CRITERIA_TYPE.GREED_ROLL, { [1] = "roll", [2] = "item" }, true);
 	add(_G.LOOT_ROLL_ROLLED_DE, CRITERIA_TYPE.DISENCHANT_ROLL, { [1] = "roll", [2] = "item", [3] = "roller" });
 
+	-- Condensed winner lines include the roll. Ordinary lines identify the roll by loot history ID.
+	for suffix, kind in pairs({ NEED = CRITERIA_TYPE.NEED_ROLL, GREED = CRITERIA_TYPE.GREED_ROLL, NEED_OFF_SPEC = CRITERIA_TYPE.NEED_ROLL }) do
+		add(_G["LOOT_ROLL_YOU_WON_NO_SPAM_" .. suffix], kind, { [2] = "first", [3] = "second" }, true, true);
+		add(_G["LOOT_ROLL_WON_NO_SPAM_" .. suffix], kind, { [2] = "roller", [3] = "first", [4] = "second" }, false, true);
+	end
+
+	add(_G.LOOT_ROLL_YOU_WON, nil, { [2] = "item" }, true, true);
+	add(_G.LOOT_ROLL_WON, nil, { [2] = "roller", [3] = "item" }, false, true);
 	Resolvers.lootRollPatterns = patterns;
 	return patterns;
 end
@@ -5718,48 +6028,162 @@ function Resolvers.IsPlayerNameOrSelf(name)
 end
 
 function Resolvers.ParseLootRollMessage(message)
-	if type(message) ~= "string" or message == "" then
+	if Private.IsSecret(message) or type(message) ~= "string" or message == "" then
 		return nil;
 	end
 
 	for _, info in ipairs(Resolvers.GetLootRollPatterns()) do
 		local captures = Resolvers.ReadPatternCaptures(info.captureRoles, string.match(message, info.pattern));
-		local rollValue = tonumber(captures.roll);
-		if rollValue then
-			local rollerName = captures.roller;
-			if info.selfRoll then
-				rollerName = (Achievements.IS_FOREVER and Private.UnitFullName("player")) or UnitName("player") or Resolvers.GetLocalizedSelfNames()[1];
+		-- Era and TBC print the item first, Forever prints the roll first.
+		if captures.first and captures.second then
+			if tonumber(captures.first) then
+				captures.roll, captures.item = captures.first, captures.second;
+			else
+				captures.item, captures.roll = captures.first, captures.second;
 			end
-			return info.criteriaType, rollValue, captures.item, rollerName;
+		end
+		local rollValue = tonumber(captures.roll);
+		if rollValue or (info.won and not info.criteriaType and captures.item) then
+			return info.criteriaType, rollValue, captures.item, captures.roller, info.selfRoll, info.won, message:match("|HlootHistory:(%d+)");
 		end
 	end
 
 	return nil;
 end
 
-function Resolvers.RecordLootRollCriteria(message)
-	local criteriaType, rollValue, itemText, rollerName = Resolvers.ParseLootRollMessage(message);
-	if not criteriaType or not rollValue or not Resolvers.IsPlayerNameOrSelf(rollerName) then
+-- A reload between the roll and the winner clears chat state. Only the exact completed roll can fill the gap.
+function Resolvers.GetWinningRollFromHistory(history, itemID, winners)
+	local api = C_LootHistory;
+	if api and api.GetSortedDropsForEncounter then
+		local states = Enum and Enum.EncounterLootDropRollState;
+		local drops = api.GetSortedDropsForEncounter(tonumber(history));
+		if not states or Private.IsSecret(drops) or type(drops) ~= "table" then return; end
+		-- Forever identifies the encounter, not an individual roll. Ignore leaders and ties in progress.
+		for _, drop in ipairs(drops) do
+			if not Private.IsSecret(drop) and not Private.IsSecret(drop.itemHyperlink) and ExtractItemIDFromLink(drop.itemHyperlink) == itemID then
+				local winner = drop.winner;
+				if not Private.IsSecret(winner) and winner and not Private.IsSecret(winner.isSelf) and winner.isSelf == true
+					and not Private.IsSecret(winner.isWinner) and winner.isWinner == true
+					and not Private.IsSecret(winner.roll) and winner.roll == 100
+					and not Private.IsSecret(winner.state) and type(winner.state) == "number" then
+					local kind;
+					if winner.state == states.NeedMainSpec or winner.state == states.NeedOffSpec then kind = CRITERIA_TYPE.NEED_ROLL;
+					elseif winner.state == states.Greed then kind = CRITERIA_TYPE.GREED_ROLL; end
+					if kind and not (winners and winners[kind]) then return kind, winner.roll; end
+				end
+			end
+		end
+		return;
+	end
+	if not api or not api.GetNumItems or not api.GetItem or not api.GetPlayerInfo then return; end
+	local count = api.GetNumItems();
+	if Private.IsSecret(count) or type(count) ~= "number" then return; end
+	for i = 1, count do
+		local id, link, players, done, winner, master = api.GetItem(i);
+		if not Private.IsSecret(id) and id == tonumber(history) then
+			if Private.IsSecret(link) or ExtractItemIDFromLink(link) ~= itemID
+				or Private.IsSecret(done) or done ~= true or Private.IsSecret(master) or master
+				or Private.IsSecret(players) or type(players) ~= "number"
+				or Private.IsSecret(winner) or type(winner) ~= "number" or winner < 1 or winner > players then return; end
+			local _, _, kind, value, won, own = api.GetPlayerInfo(i, winner);
+			if Private.IsSecret(own) or own ~= true or Private.IsSecret(won) or won ~= true
+				or Private.IsSecret(kind) or type(kind) ~= "number" or Private.IsSecret(value) or type(value) ~= "number" then return; end
+			if kind == LOOT_ROLL_TYPE_NEED then return CRITERIA_TYPE.NEED_ROLL, value; end
+			if kind == LOOT_ROLL_TYPE_GREED then return CRITERIA_TYPE.GREED_ROLL, value; end
+			return;
+		end
+	end
+end
+
+-- A 100 alone is not a win. Greedy can lose to Need, and tied rolls need a winner.
+function Resolvers.RecordWinningRoll(roll, loaded)
+	local ctx = loaded or Resolvers.BuildLootItemContext(roll.itemText);
+	if not ctx.itemQuality or not ctx.itemLevel then
+		if not loaded then Resolvers.WhenLootItemLoads(ctx, function(item) Resolvers.RecordWinningRoll(roll, item); end); end
 		return false;
 	end
+	ctx.rollValue, ctx.itemText = roll.value, roll.itemText;
+	if not RecordCriteriaEvent(roll.kind, roll.value, ctx) then return false; end
+	Resolvers.ScheduleCriteriaTypesRefresh(Resolvers.MarkCriteriaRefreshType(nil, roll.kind), true, 0.25, "loot-roll");
+	return true;
+end
 
-	Private.state = Private.state or {};
-	Private.state.recentLootRollMessages = Private.state.recentLootRollMessages or {};
+local function ConfirmWinningRoll(roll)
+	if not roll.won or roll.confirmed or not roll.itemID then return false; end
+	if not roll.kind then
+		roll.kind, roll.value = Resolvers.GetWinningRollFromHistory(roll.history, roll.itemID, roll.winners);
+	end
+	if roll.value ~= 100 then return false; end
+	roll.confirmed = true;
+	if roll.winners then
+		if roll.winners[roll.kind] then return false; end
+		roll.winners[roll.kind] = true;
+	end
+	return Resolvers.RecordWinningRoll(roll);
+end
+
+-- The completed history row can arrive after the personal winner line.
+function Resolvers.RecordPendingLootWins()
+	local rolls = Private.state.recentLootRollMessages;
+	if not rolls then return; end
 	local now = Resolvers.GetNow();
-	local key = tostring(criteriaType) .. ":" .. tostring(rollValue) .. ":" .. tostring(itemText or "");
-	if Private.state.recentLootRollMessages[key] and (now - Private.state.recentLootRollMessages[key]) < 2 then
+	for key, roll in pairs(rolls) do
+		if now >= roll.expires then
+			rolls[key] = nil;
+		elseif roll.won and not roll.kind then
+			ConfirmWinningRoll(roll);
+		end
+	end
+end
+
+function Resolvers.RecordLootRollCriteria(message, retried)
+	local criteriaType, rollValue, itemText, rollerName, selfRoll, won, history = Resolvers.ParseLootRollMessage(message);
+	if not criteriaType and not won then return false; end
+	if not selfRoll and not Resolvers.IsPlayerNameOrSelf(rollerName) then
+		-- Only a full name stays unambiguous across roster changes.
+		if Achievements.IS_FOREVER and not retried then
+			local name = Private.NormaliseForeverName(rollerName);
+			local own = Private.UnitFullName("player");
+			if name and name:find(" ", 1, true) and (not own or not own:find(" ", 1, true)) then
+				C_Timer.After(1, function() Resolvers.RecordLootRollCriteria(message, true); end);
+			end
+		end
 		return false;
 	end
-	Private.state.recentLootRollMessages[key] = now;
 
-	local recorded = Resolvers.RecordCriteriaProgress(criteriaType, rollValue, 1, {
-		rollValue = rollValue,
-		itemText = itemText,
-	}, "loot-roll-" .. key);
-	if recorded then
-		Resolvers.ScheduleCriteriaTypesRefresh(Resolvers.MarkCriteriaRefreshType(nil, criteriaType), true, 0.25, "loot-roll");
+	local itemID = ExtractItemIDFromLink(itemText);
+	local historyKey = history and itemID and history .. ":" .. itemID;
+	if not historyKey and not criteriaType then return false; end
+	local key = historyKey or tostring(criteriaType) .. ":" .. tostring(rollValue) .. ":" .. tostring(itemText or "");
+	local now = Resolvers.GetNow();
+	local rolls = Private.state.recentLootRollMessages or {};
+	Private.state.recentLootRollMessages = rolls;
+	for id, entry in pairs(rolls) do
+		if now >= entry.expires then rolls[id] = nil; end
 	end
-	return recorded;
+	local roll = rolls[key] or { expires = now + (historyKey and 10 or 2) };
+	rolls[key] = roll;
+	if historyKey and C_LootHistory and C_LootHistory.GetSortedDropsForEncounter then
+		-- An encounter may drop the same item twice. Share only confirmed wins with the history lookup.
+		roll.winners = roll.winners or {};
+		if criteriaType then
+			key = key .. ":" .. criteriaType .. ":" .. rollValue;
+			roll = rolls[key] or { expires = roll.expires, winners = roll.winners };
+		elseif roll.confirmed then
+			roll = { expires = roll.expires, winners = roll.winners };
+		end
+		rolls[key] = roll;
+	end
+	local recorded = false;
+	if criteriaType and roll.kind and (roll.kind ~= criteriaType or roll.value ~= rollValue) then return false; end
+	if criteriaType and not roll.kind then
+		roll.kind, roll.value, roll.itemText = criteriaType, rollValue, itemText;
+		recorded = Resolvers.IncrementCriteriaAssetProgress(criteriaType, rollValue, 1, nil, GetProgressCharacterName());
+	end
+	if won then
+		roll.won, roll.history, roll.itemID, roll.itemText = true, history, itemID, itemText;
+	end
+	return ConfirmWinningRoll(roll) or recorded;
 end
 
 function Resolvers.GetSelfLootPatterns()
@@ -5822,15 +6246,21 @@ function Resolvers.RecordLootedItem(itemID, count)
 	return Resolvers.IncrementCriteriaAssetProgress(CRITERIA_TYPE.LOOT_ITEM, itemID, math.max(1, count or 1), nil, GetProgressCharacterName());
 end
 
-function Resolvers.TopUpLootedItems(countOwned, itemIDs)
-	for itemID in pairs(itemIDs or Resolvers.GetLootItemCriteriaItems()) do
+function Resolvers.TopUpLootedItems(countOwned, itemIDs, done)
+	local checked = false;
+	for itemID in pairs(itemIDs) do
 		local owned = countOwned(itemID);
-		local progress = Resolvers.GetSavedCriteriaAssetProgress(CRITERIA_TYPE.LOOT_ITEM, itemID)[CRITERIA_TYPE.LOOT_ITEM];
-		local saved = progress and progress[itemID] and tonumber(progress[itemID].quantity) or 0;
-		if not Private.IsSecret(owned) and type(owned) == "number" and owned > saved then
-			Resolvers.IncrementCriteriaAssetProgress(CRITERIA_TYPE.LOOT_ITEM, itemID, owned - saved, nil, GetProgressCharacterName());
+		if not Private.IsSecret(owned) and type(owned) == "number" and owned >= 0 then
+			local progress = Resolvers.GetSavedCriteriaAssetProgress(CRITERIA_TYPE.LOOT_ITEM, itemID)[CRITERIA_TYPE.LOOT_ITEM];
+			local saved = progress and progress[itemID] and tonumber(progress[itemID].quantity) or 0;
+			if owned > saved then
+				Resolvers.IncrementCriteriaAssetProgress(CRITERIA_TYPE.LOOT_ITEM, itemID, owned - saved, nil, GetProgressCharacterName());
+			end
+			if done then done[itemID] = true; end
+			checked = true;
 		end
 	end
+	return checked;
 end
 
 -- Items in the loaded data this character has not backfilled yet; a 1.2.2 flag stands for every item.
@@ -5857,6 +6287,7 @@ end
 
 function Resolvers.GetEquippedBagInfo(bagID)
 	local inventorySlot = C_Container.ContainerIDToInventoryID and C_Container.ContainerIDToInventoryID(bagID);
+	if Private.IsSecret(inventorySlot) then return inventorySlot; end
 	return inventorySlot and GetInventoryItemID("player", inventorySlot), C_Container.GetContainerNumSlots(bagID);
 end
 
@@ -5880,7 +6311,7 @@ function Resolvers.TopUpLateBags()
 	local late = Resolvers.lootItemLateBags;
 	if not late or Resolvers.GetNow() - late.at > 10 then
 		Resolvers.lootItemLateBags = nil;
-		return false;
+		return;
 	end
 	local appeared = {};
 	for bagID in pairs(late.bags) do
@@ -5890,13 +6321,15 @@ function Resolvers.TopUpLateBags()
 		end
 	end
 	if #appeared == 0 or not Resolvers.BagContentsLoaded() then
-		return false;
+		return;
 	end
 	for _, bagID in ipairs(appeared) do
 		late.bags[bagID] = nil;
 	end
-	Resolvers.TopUpLootedItems(GetOwnedItemCount, late.items);
-	return true;
+	-- Reopen these items for the regular scan so a restricted count stays pending.
+	for itemID in pairs(late.items) do
+		AchievementsCharacterDB.lootItemBackfilled[itemID] = nil;
+	end
 end
 
 -- Once per item and character, after BAG_UPDATE_DELAYED or a UI reload: copies owned then (bags, bank, equipped) count as looted.
@@ -5904,18 +6337,19 @@ function Resolvers.BackfillLootedItems(bagsLoaded)
 	if bagsLoaded then
 		Resolvers.lootItemBagsLoaded = true;
 	end
+	Resolvers.TopUpLateBags();
 	local pending, done = Resolvers.GetPendingLootedItems("lootItemBackfilled", "lootItemBackfill");
-	if not pending then
-		return Resolvers.TopUpLateBags();
-	end
-	if not Resolvers.lootItemBagsLoaded or not Resolvers.BagContentsLoaded() then
+	if not pending or not Resolvers.lootItemBagsLoaded or not Resolvers.BagContentsLoaded() then
 		return false;
 	end
-	Resolvers.TopUpLootedItems(GetOwnedItemCount, pending);
-	for itemID in pairs(pending) do
-		done[itemID] = true;
+	if not Resolvers.TopUpLootedItems(GetOwnedItemCount, pending, done) then
+		return false;
 	end
 	AchievementsCharacterDB.lootItemBackfill = true;
+
+	-- Retries for hidden counts must keep the original bag window and item set.
+	if Resolvers.lootItemBagsScanned then return true; end
+	Resolvers.lootItemBagsScanned = true;
 	local emptyBags = {};
 	for bagID = 1, NUM_BAG_SLOTS or 4 do
 		local bagItemID = Resolvers.GetEquippedBagInfo(bagID);
@@ -5958,16 +6392,15 @@ function Resolvers.BackfillBankLootedItems()
 	if not pending then
 		return false;
 	end
-	Resolvers.TopUpLootedItems(function(itemID)
+	local checked = Resolvers.TopUpLootedItems(function(itemID)
 		local withBank, withoutBank = C_Item.GetItemCount(itemID, true), C_Item.GetItemCount(itemID);
-		if Private.IsSecret(withBank) or Private.IsSecret(withoutBank) then
+		if Private.IsSecret(withBank) or Private.IsSecret(withoutBank)
+			or type(withBank) ~= "number" or type(withoutBank) ~= "number" then
 			return nil;
 		end
-		return (tonumber(withBank) or 0) - (tonumber(withoutBank) or 0);
-	end, pending);
-	for itemID in pairs(pending) do
-		done[itemID] = true;
-	end
+		return withBank - withoutBank;
+	end, pending, done);
+	if not checked then return false; end
 	AchievementsCharacterDB.lootItemBankBackfill = true;
 	return true;
 end
@@ -5998,6 +6431,20 @@ function Resolvers.RecordLootAcquisitionCriteria(message)
 			end
 			if Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.OBTAIN_ANY_ITEM, 0, 1, ctx, "obtain-any-item-" .. itemLink) then
 				refreshTypes = Resolvers.MarkCriteriaRefreshType(refreshTypes, CRITERIA_TYPE.OBTAIN_ANY_ITEM);
+			end
+			-- The item count is already recorded. Retry only the quality filters on a cache miss.
+			if not ctx.itemQuality then
+				Resolvers.WhenLootItemLoads(ctx, function(item)
+					if not item.itemQuality then return; end
+					local changed;
+					if looted and RecordCriteriaEvent(CRITERIA_TYPE.LOOT_ANY_ITEM, 0, item) then
+						changed = Resolvers.MarkCriteriaRefreshType(changed, CRITERIA_TYPE.LOOT_ANY_ITEM);
+					end
+					if RecordCriteriaEvent(CRITERIA_TYPE.OBTAIN_ANY_ITEM, 0, item) then
+						changed = Resolvers.MarkCriteriaRefreshType(changed, CRITERIA_TYPE.OBTAIN_ANY_ITEM);
+					end
+					Resolvers.ScheduleCriteriaTypesRefresh(changed, true, 0.25, "loot-quality");
+				end);
 			end
 		end
 	end
@@ -6215,10 +6662,9 @@ function Resolvers.RecordVendorItemSale(bagID, slotID)
 		return false;
 	end
 	local itemID = GetContainerItemIDCompat(bagID, slotID);
-	if not itemID then
-		return false;
-	end
-	local quantity = GetContainerItemCountCompat(bagID, slotID) or 1;
+	if Private.IsSecret(itemID) or not itemID then return false; end
+	local quantity = GetContainerItemCountCompat(bagID, slotID);
+	if not quantity then return false; end
 	local vendorPrice = 0;
 	local sellPrice = select(11, API.GetItemInfo(itemID));
 	vendorPrice = tonumber(sellPrice) or 0;
@@ -6340,32 +6786,70 @@ function Resolvers.ResolveHonorableKills(context)
 	return BuildResult(lifetimeKills >= requiredQuantity, lifetimeKills, requiredQuantity, nil, "honorable-kills");
 end
 
-function Resolvers.RecordInstanceRun()
+function Resolvers.RetryInstanceRun()
+	local pending = Resolvers.pendingInstanceRun;
+	if pending and Resolvers.RecordInstanceRun(false, pending) then
+		Resolvers.ScheduleCriteriaTypesRefresh(CRITERIA_TYPE.RUN_INSTANCE_WITH_MAX_PLAYERS, false, 0.15, "instance-run");
+	end
+end
+
+function Resolvers.RecordInstanceRun(resuming, pending)
 	Private.state = Private.state or {};
-	local _, instanceType, _, _, maxPlayers, _, _, instanceMapID = GetInstanceInfo();
-	maxPlayers = tonumber(maxPlayers);
-	instanceMapID = tonumber(instanceMapID);
-	if not maxPlayers or maxPlayers == 0 or not instanceMapID or instanceMapID == 0 or (instanceType ~= "party" and instanceType ~= "raid") then
-		Private.state.lastInstanceRunKey = nil;
+	local state = Private.state;
+	if not pending then Resolvers.pendingInstanceRun = nil; end
+	if resuming then state.resumingInstance = true; end
+	local instanceType, instanceMapID, maxPlayers = Resolvers.GetKnownInstance();
+	if not instanceType then return false; end
+	if instanceType ~= "party" and instanceType ~= "raid" then
+		Resolvers.pendingInstanceRun = nil;
+		state.lastInstanceRunKey, state.resumingInstance, state.encounterDefeats = nil, nil, nil;
+		return false;
+	end
+	if not instanceMapID or instanceMapID <= 0 then return false; end
+	if pending and (pending.kind ~= instanceType or pending.mapID ~= instanceMapID) then
+		Resolvers.pendingInstanceRun, state.resumingInstance = nil, nil;
+		return false;
+	end
+	if state.resumingInstance == true then state.resumingInstance = instanceMapID; end
+	maxPlayers = not Private.IsSecret(maxPlayers) and tonumber(maxPlayers) or nil;
+	if not maxPlayers or maxPlayers <= 0 then
+		-- The instance can report zero slots until the frame after world entry.
+		if not pending then
+			pending = { kind = instanceType, mapID = instanceMapID };
+			Resolvers.pendingInstanceRun = pending;
+			for _, delay in ipairs({ 0, 0.4, 2 }) do
+				C_Timer.After(delay, function()
+					if Resolvers.pendingInstanceRun ~= pending then return; end
+					Resolvers.RetryInstanceRun();
+					if delay == 2 then Resolvers.pendingInstanceRun = nil; end
+				end);
+			end
+		end
 		return false;
 	end
 
+	Resolvers.pendingInstanceRun = nil;
 	local key = tostring(instanceMapID) .. ":" .. tostring(maxPlayers);
-	if Private.state.lastInstanceRunKey == key then
-		return false;
-	end
-	Private.state.lastInstanceRunKey = key;
+	local sameRun = state.resumingInstance == instanceMapID or state.lastInstanceRunKey == key;
+	state.lastInstanceRunKey, state.resumingInstance = key, nil;
+	if sameRun then return false; end
+	state.encounterDefeats = nil;
 	return Resolvers.RecordCriteriaProgress(CRITERIA_TYPE.RUN_INSTANCE_WITH_MAX_PLAYERS, maxPlayers, 1, { mapID = instanceMapID, zoneAreaID = instanceMapID }, "run-instance-" .. key);
 end
 
 function Resolvers.RecordEncounterDefeat(encounterID, success)
+	if Private.IsSecret(encounterID) or Private.IsSecret(success) then return false; end
 	encounterID = tonumber(encounterID);
-	if not encounterID or encounterID == 0 then
+	if not encounterID or encounterID <= 0 or (success ~= true and tonumber(success) ~= 1) then
 		return false;
 	end
-	if success ~= nil and success ~= true and tonumber(success) ~= 1 then
-		return false;
-	end
+
+	-- BOSS_KILL and ENCOUNTER_END can report the same victory in either order.
+	Private.state = Private.state or {};
+	Private.state.encounterDefeats = Private.state.encounterDefeats or {};
+	local defeats, now = Private.state.encounterDefeats, GetTime();
+	if defeats[encounterID] and now - defeats[encounterID] < 3 then return false; end
+	defeats[encounterID] = now;
 
 	local ctx = {
 		encounterID = encounterID,
@@ -6413,8 +6897,8 @@ function Resolvers.BackfillCurrentState(isReloadingUi, isInitialLogin)
 		Resolvers.BackfillLootedItems(isReloadingUi);
 		recorded = Resolvers.RecordLoginCriteria() or recorded;
 		recorded = RecordBattlegroundParticipation(isReloadingUi, isInitialLogin) or recorded;
-		recorded = Resolvers.RecordArenaParticipation() or recorded;
-		recorded = Resolvers.RecordInstanceRun() or recorded;
+		recorded = Resolvers.RecordArenaParticipation(isReloadingUi, isInitialLogin) or recorded;
+		recorded = Resolvers.RecordInstanceRun(isReloadingUi or isInitialLogin) or recorded;
 		recorded = Resolvers.RecordPlayerAuraCriteria("player") or recorded;
 		Resolvers.RecordEquippedItemSlot();
 		recorded = Resolvers.RecordWorldStateScan() or recorded;
@@ -6751,10 +7235,14 @@ function Resolvers.CacheTargetFacts(guid, unit, flags, creatureID)
 		if not Private.IsSecret(level) and level and level > 0 then
 			facts.level = level;
 		end
-		if creatureID and not facts.isPlayer and UnitIsTrivial and facts.isTrivial == nil then
-			local trivial = UnitIsTrivial(unit);
-			if not Private.IsSecret(trivial) and type(trivial) == "boolean" then
-				facts.isTrivial = trivial;
+		if creatureID and not facts.isPlayer and UnitIsTrivial then
+			-- A level-up can change a living target's color, even during a pull.
+			local dead = facts.isTrivial ~= nil and UnitIsDead(unit);
+			if not Private.IsSecret(dead) and dead == false then
+				local trivial = UnitIsTrivial(unit);
+				if not Private.IsSecret(trivial) and type(trivial) == "boolean" then
+					facts.isTrivial = trivial;
+				end
 			end
 		end
 		if API.UnitIsMounted then
@@ -6923,15 +7411,17 @@ end
 
 GetCurrentMapID = function()
 	local _, _, _, _, _, _, _, instanceMapID = GetInstanceInfo();
-	instanceMapID = tonumber(instanceMapID);
-	if instanceMapID and instanceMapID ~= 0 then
+	instanceMapID = not Private.IsSecret(instanceMapID) and tonumber(instanceMapID) or nil;
+	if instanceMapID and instanceMapID > 0 then
 		return instanceMapID;
 	end
-	return C_Map.GetBestMapForUnit("player");
+	return GetCurrentZoneAreaID();
 end
 
 GetCurrentZoneAreaID = function()
-	return C_Map.GetBestMapForUnit("player");
+	local uiMapID = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player");
+	uiMapID = not Private.IsSecret(uiMapID) and tonumber(uiMapID) or nil;
+	return uiMapID and uiMapID > 0 and uiMapID or nil;
 end
 
 function Resolvers.GetAreaZoneID(areaID)
@@ -7031,7 +7521,8 @@ function Resolvers.GetCurrentInstanceDifficulty(ctx)
 		end
 	end
 	local _, _, difficultyID, _, maxPlayers = GetInstanceInfo();
-	return tonumber(difficultyID), tonumber(maxPlayers);
+	return not Private.IsSecret(difficultyID) and tonumber(difficultyID) or nil,
+		not Private.IsSecret(maxPlayers) and tonumber(maxPlayers) or nil;
 end
 
 function Resolvers.GetCurrentGroupSize()
@@ -7693,14 +8184,23 @@ MODIFIER_LEAF_DECODERS[18] = function(ctx, asset, _, _, _, treeID)
 	return Resolvers.DebugUnsupportedModifier(ctx, 18, asset, treeID);
 end;
 
--- 20: MAP_DIFFICULTY_OLD. In Wrath-era rows this is the old raid-size
--- gate: 0 = 10-player, 1 = 25-player.
+-- 20: MAP_DIFFICULTY_OLD. Normal/heroic for dungeons, 10/25 players for raids.
 MODIFIER_LEAF_DECODERS[20] = function(ctx, asset)
 	local expected = tonumber(asset) or 0;
 	if type(ctx) == "table" and ctx.oldMapDifficulty ~= nil then
 		return tonumber(ctx.oldMapDifficulty) == expected;
 	end
-	local _, maxPlayers = Resolvers.GetCurrentInstanceDifficulty(ctx);
+	local difficultyID, maxPlayers = Resolvers.GetCurrentInstanceDifficulty(ctx);
+	if maxPlayers == 5 then
+		if not difficultyID or difficultyID <= 0 then return false; end
+		if GetDifficultyInfo then
+			local _, mode, heroic = GetDifficultyInfo(difficultyID);
+			return not Private.IsSecret(mode) and mode == "party" and not Private.IsSecret(heroic)
+				and type(heroic) == "boolean" and expected == (heroic and 1 or 0);
+		end
+		return (expected == 0 and (difficultyID == 1 or difficultyID == 173))
+			or (expected == 1 and (difficultyID == 2 or difficultyID == 174));
+	end
 	if not maxPlayers or maxPlayers == 0 then
 		return false;
 	end
@@ -7736,19 +8236,11 @@ MODIFIER_LEAF_DECODERS[21] = function(ctx, asset)
 	return playerLevel - targetLevel <= (asset or 0);
 end;
 
--- 24: ARENA_TYPE / PlayerInArenaWithTeamSize. asset = team size (2/3/5).
--- Checks the active arena bracket against the modifier's expected team size.
-MODIFIER_LEAF_DECODERS[24] = function(_, asset)
-	if _.arenaTeamSize then return _.arenaTeamSize == asset; end
-	local _, isArena = IsActiveBattlefieldArena();
-	if not isArena then return false; end
-	for i = 1, GetMaxBattlefieldID() do
-		local status, _, _, _, _, teamSize = GetBattlefieldStatus(i);
-		if status == "active" and teamSize == asset then
-			return true;
-		end
-	end
-	return false;
+-- 24: ARENA_TYPE / PlayerInArenaWithTeamSize. Also applies to skirmishes.
+MODIFIER_LEAF_DECODERS[24] = function(ctx, asset)
+	if Private.IsSecret(ctx.arenaTeamSize) then return false; end
+	if not ctx.arenaTeamSize then ctx = Resolvers.GetActiveArenaContext(); end
+	return ctx ~= nil and ctx.arenaTeamSize == asset;
 end;
 
 -- 25: SOURCE_RACE == asset (ChrRaces id).
@@ -8321,12 +8813,14 @@ RecordCriteriaEvent = function(criteriaType, assetID, ctx, dedupeKey, amount)
 	end
 
 	local characterName = GetProgressCharacterName();
+	local credited = ctx and ctx.creditedCriteria;
 	for _, criteria in ipairs(Resolvers.GetPerCriteriaRecordableCriteriaByType(criteriaType)) do
-		if MatchesCriteriaAsset(criteria, assetID, criteriaType)
+		if (not credited or not credited[criteria.id]) and MatchesCriteriaAsset(criteria, assetID, criteriaType)
 			and Resolvers.CriteriaAttemptActive(criteria)
 			and EvaluateCriteriaModifier(criteria, ctx)
 		then
 			Resolvers.IncrementCriteriaProgress(criteria.id, incrementAmount, nil, characterName);
+			if credited then credited[criteria.id] = true; end
 			recorded = true;
 		end
 	end
@@ -8509,7 +9003,7 @@ do
 			return false;
 		end
 		local _, instanceType = GetInstanceInfo();
-		if instanceType == "arena" then
+		if not Private.IsSecret(instanceType) and instanceType == "arena" then
 			return true;
 		end
 		local playerFaction = UnitFactionGroup("player");
@@ -8609,19 +9103,17 @@ do
 	Resolvers.IsGreyVictim = IsGreyVictim;
 
 	local function FindRecentPlayerDeath(killState, name, at)
-		local shortName = ShortPlayerName(name);
-		local exact, short, ambiguous;
+		local base, realm = name:match("^([^%-]+)%-(.+)$");
+		local localName = realm and Private.IsLocalRealm(realm) and base;
+		local found;
 		for _, death in ipairs(killState.deaths) do
-			if not death.grey and math.abs(death.at - at) <= PLAYER_KILL_WINDOW then
-				if death.name == name then
-					exact = death;
-				elseif ShortPlayerName(death.name) == shortName then
-					ambiguous = ambiguous or (short ~= nil and short.guid ~= death.guid);
-					short = death;
-				end
+			if not death.grey and math.abs(death.at - at) <= PLAYER_KILL_WINDOW
+				and (death.name == name or death.name == localName or (not realm and ShortPlayerName(death.name) == name)) then
+				if found and found.guid ~= death.guid then return nil; end
+				found = death;
 			end
 		end
-		return exact or (not ambiguous and short) or nil;
+		return found;
 	end
 
 	local function ResolvePendingHonorKills(killState, now)
@@ -8751,7 +9243,6 @@ local function HandleCombatLogCriteria()
 				sourceGUID = sourceGUID,
 				sourceFlags = sourceFlags,
 				destGUID = destGUID,
-				destFlags = destFlags,
 				sourceIsEnemy = sourceFlags and COMBATLOG_OBJECT_REACTION_HOSTILE and HasFlag(sourceFlags, COMBATLOG_OBJECT_REACTION_HOSTILE) or false,
 			};
 		end
@@ -9123,14 +9614,10 @@ local function HookEmoteCriteria()
 	return true;
 end
 
--- 37: ARENA_RATING_MIN. Used by arena streak/title criteria.
+-- 37: Hotter Streak requires the current rating in the bracket that was played.
 MODIFIER_LEAF_DECODERS[37] = function(ctx, asset)
-	if ctx.arenaRating then
-		return ctx.arenaRating >= (asset or 0);
-	end
-	return (Resolvers.GetArenaRating(2, true) or 0) >= (asset or 0)
-		or (Resolvers.GetArenaRating(3, true) or 0) >= (asset or 0)
-		or (Resolvers.GetArenaRating(5, true) or 0) >= (asset or 0);
+	local rating = ctx.arenaRating;
+	return not Private.IsSecret(rating) and type(rating) == "number" and rating >= (asset or 0);
 end;
 
 -- 38: PLAYER_HAS_TITLE. Title APIs differ between Classic branches, so use
@@ -9139,9 +9626,10 @@ MODIFIER_LEAF_DECODERS[38] = function(_, asset)
 	return Resolvers.PlayerHasTitle(asset);
 end;
 
--- 39: SOURCE_LEVEL_MIN. WotLK arena/title rows commonly gate at level 80.
+-- 39: SOURCE_LEVEL_MIN.
 MODIFIER_LEAF_DECODERS[39] = function(_, asset)
-	return (UnitLevel("player") or 0) >= (asset or 0);
+	local level = UnitLevel("player");
+	return not Private.IsSecret(level) and type(level) == "number" and level >= (asset or 0);
 end;
 
 local function ResolveEmote(context)

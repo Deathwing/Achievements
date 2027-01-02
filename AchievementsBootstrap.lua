@@ -30,6 +30,7 @@ end
 RegisterEventSafe("ADDON_LOADED");
 RegisterEventSafe("PLAYER_ENTERING_WORLD");
 RegisterEventSafe("ZONE_CHANGED_NEW_AREA");
+RegisterEventSafe("UPDATE_INSTANCE_INFO");
 RegisterEventSafe("PLAYER_LEVEL_UP");
 RegisterEventSafe("QUEST_ACCEPTED");
 RegisterEventSafe("QUEST_TURNED_IN");
@@ -61,10 +62,18 @@ RegisterEventSafe("LOOT_READY");
 RegisterEventSafe("LOOT_OPENED");
 RegisterEventSafe("LOOT_CLOSED");
 RegisterEventSafe("CHAT_MSG_LOOT");
+if C_LootHistory and C_LootHistory.GetSortedDropsForEncounter then
+	RegisterEventSafe("LOOT_HISTORY_UPDATE_DROP");
+	RegisterEventSafe("LOOT_HISTORY_UPDATE_ENCOUNTER");
+elseif C_LootHistory then
+	RegisterEventSafe("LOOT_HISTORY_ROLL_COMPLETE");
+	RegisterEventSafe("LOOT_HISTORY_FULL_UPDATE");
+end
 RegisterEventSafe("CHAT_MSG_MONEY");
 RegisterEventSafe("PLAYER_EQUIPMENT_CHANGED");
 RegisterEventSafe("PLAYERBANKSLOTS_CHANGED");
 RegisterEventSafe("BANKFRAME_OPENED");
+RegisterEventSafe("BANKFRAME_CLOSED");
 RegisterEventSafe("PLAYER_MONEY");
 -- Forever forbids addon combat log registration.
 if type(CombatLogGetCurrentEventInfo) == "function" then
@@ -75,11 +84,17 @@ if not Achievements.IS_FOREVER then
 	RegisterEventSafe("CHAT_MSG_COMBAT_HONOR_GAIN");
 end
 RegisterEventSafe("PLAYER_DEAD");
+RegisterEventSafe("PLAYER_ALIVE");
+RegisterEventSafe("PLAYER_UNGHOST");
+if eventFrame.RegisterUnitEvent then
+	pcall(eventFrame.RegisterUnitEvent, eventFrame, "UNIT_HEALTH", "player");
+end
 RegisterEventSafe("PLAYER_PVP_RANK_CHANGED");
 RegisterEventSafe("UPDATE_BATTLEFIELD_STATUS");
 RegisterEventSafe("UPDATE_BATTLEFIELD_SCORE");
 if Achievements.IS_FOREVER then
 	RegisterEventSafe("PVP_MATCH_COMPLETE");
+	RegisterEventSafe("PLAYER_REGEN_ENABLED");
 end
 RegisterEventSafe("BATTLEGROUND_POINTS_UPDATE");
 RegisterEventSafe("PVP_WORLDSTATE_UPDATE");
@@ -157,6 +172,28 @@ local mailScanPending;
 local lastMailScanAt;
 local lastMailScanCount = 0;
 local lastQuestTurnInAt;
+local function RecordBattlegroundScore(matchComplete)
+	local objectives = Achievements.RecordBattlefieldObjectives(matchComplete);
+	return Achievements.RecordBattlegroundWin(matchComplete) or objectives;
+end
+
+local bankOpen;
+local playerDeathRecorded;
+
+local function CheckPlayerLife(enteringWorld)
+	local dead = UnitIsDeadOrGhost("player");
+	if Achievements.private.IsSecret(dead) then
+		if not enteringWorld or type(UnitIsGhost) ~= "function" then return; end
+		dead = UnitIsGhost("player");
+		if Achievements.private.IsSecret(dead) or not dead then return; end
+	end
+	if not dead and playerDeathRecorded then
+		playerDeathRecorded = nil;
+		if Achievements.FinishPendingPlayerDeath then Achievements.FinishPendingPlayerDeath(); end
+	elseif enteringWorld and dead then
+		playerDeathRecorded = true;
+	end
+end
 
 local function GetInboxCount()
 	return GetInboxNumItems and tonumber((GetInboxNumItems())) or 0;
@@ -236,7 +273,17 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		return;
 	end
 
+	if event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" or event == "UNIT_HEALTH" then
+		if playerDeathRecorded and (event ~= "UNIT_HEALTH" or arg1 == "player") then
+			CheckPlayerLife(false);
+		end
+		return;
+	end
+
 	if event == "PLAYER_DEAD" then
+		-- Releasing the corpse can repeat this event long after the death.
+		if playerDeathRecorded then return; end
+		playerDeathRecorded = true;
 		if Achievements.RecordPlayerDeath then
 			Achievements.RecordPlayerDeath();
 		end
@@ -332,6 +379,12 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		return;
 	end
 
+	if event == "LOOT_HISTORY_ROLL_COMPLETE" or event == "LOOT_HISTORY_FULL_UPDATE"
+		or event == "LOOT_HISTORY_UPDATE_DROP" or event == "LOOT_HISTORY_UPDATE_ENCOUNTER" then
+		Achievements.criteriaResolvers.RecordPendingLootWins();
+		return;
+	end
+
 	if event == "CHAT_MSG_LOOT" then
 		if Achievements.RecordLootAcquisitionCriteria then
 			Achievements.RecordLootAcquisitionCriteria(arg1);
@@ -370,11 +423,27 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		return;
 	end
 
-	if event == "UPDATE_WORLD_STATES" or event == "UPDATE_UI_WIDGET" or event == "UPDATE_ALL_UI_WIDGETS" or event == "UPDATE_BATTLEFIELD_SCORE" or event == "BATTLEGROUND_POINTS_UPDATE" or event == "PVP_WORLDSTATE_UPDATE" then
+	if event == "UPDATE_WORLD_STATES" or event == "UPDATE_UI_WIDGET" or event == "UPDATE_ALL_UI_WIDGETS" or event == "UPDATE_BATTLEFIELD_SCORE" or event == "PVP_MATCH_COMPLETE" or event == "BATTLEGROUND_POINTS_UPDATE" or event == "PVP_WORLDSTATE_UPDATE" then
 		if Achievements.RecordWorldStateScan then
 			Achievements.RecordWorldStateScan();
 		end
-		local recorded = event == "UPDATE_BATTLEFIELD_SCORE" and Achievements.RecordBattlefieldObjectives and Achievements.RecordBattlefieldObjectives();
+		local recorded;
+		if event == "UPDATE_BATTLEFIELD_SCORE" or event == "PVP_MATCH_COMPLETE" then
+			recorded = RecordBattlegroundScore(event == "PVP_MATCH_COMPLETE") or Achievements.RecordArenaWin();
+			if event == "PVP_MATCH_COMPLETE" then
+				Achievements.RequestBattlefieldObjectiveScore();
+				-- The winner and last objective can arrive after the completion event.
+				local battle = AchievementsCharacterDB.battleState;
+				if battle then
+					C_Timer.After(2, function()
+						if AchievementsCharacterDB.battleState ~= battle then return; end
+						if RecordBattlegroundScore() then
+							Achievements.RefreshCriteriaAchievements(true);
+						end
+					end);
+				end
+			end
+		end
 		if recorded == true then
 			Achievements.RefreshCriteriaAchievements(true);
 		else
@@ -394,13 +463,6 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 			Achievements.RequestBattlefieldObjectiveScore();
 		end
 		ScheduleCriteriaTypeRefresh(WORLD_STATE_REFRESH_TYPES, false, 1, event);
-		return;
-	end
-
-	if event == "PVP_MATCH_COMPLETE" then
-		if Achievements.RequestBattlefieldObjectiveScore then
-			Achievements.RequestBattlefieldObjectiveScore();
-		end
 		return;
 	end
 
@@ -442,6 +504,10 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 
 	if event == "BAG_UPDATE_DELAYED" or event == "ITEM_PUSH" or event == "PLAYERBANKSLOTS_CHANGED" then
 		ClearCharacterScanCache("items");
+		if event == "PLAYERBANKSLOTS_CHANGED" and bankOpen and Achievements.BackfillBankLootedItems() then
+			ScheduleCriteriaRefresh(true, 0.35, event);
+			return;
+		end
 		if event == "BAG_UPDATE_DELAYED" and Achievements.ScheduleLootedItemBackfill then
 			Achievements.ScheduleLootedItemBackfill();
 		end
@@ -449,7 +515,13 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		return;
 	end
 
+	if event == "BANKFRAME_CLOSED" then
+		bankOpen = nil;
+		return;
+	end
+
 	if event == "BANKFRAME_OPENED" then
+		bankOpen = true;
 		if Achievements.BackfillBankLootedItems and Achievements.BackfillBankLootedItems() then
 			ScheduleCriteriaRefresh(true, 0.35, event);
 		end
@@ -484,7 +556,11 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		return;
 	end
 
-	if event == "ZONE_CHANGED_NEW_AREA" then
+	if event == "ZONE_CHANGED_NEW_AREA" or event == "UPDATE_INSTANCE_INFO" then
+		if Achievements.criteriaResolvers and Achievements.criteriaResolvers.RetryInstanceRun then
+			Achievements.criteriaResolvers.RetryInstanceRun();
+		end
+		if event == "UPDATE_INSTANCE_INFO" then return; end
 		if Achievements.criteriaResolvers and Achievements.criteriaResolvers.UpdateCachedInstanceMap then
 			Achievements.criteriaResolvers.UpdateCachedInstanceMap();
 		end
@@ -505,6 +581,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 	end
 
 	if event == "PLAYER_ENTERING_WORLD" then
+		CheckPlayerLife(arg1 == true or arg2 == true);
 		if Achievements.criteriaResolvers and Achievements.criteriaResolvers.UpdateCachedInstanceMap then
 			Achievements.criteriaResolvers.UpdateCachedInstanceMap();
 		end
@@ -542,9 +619,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		return;
 	end
 
-	-- A button that could not be created, or on Forever hooked, in combat is retried on later events.
-	local microButton = rawget(_G, "AchievementMicroButton");
-	if not microButton or (Achievements.IS_FOREVER and not microButton.achievementsAddonClickHooked) then
+	if event == "PLAYER_REGEN_ENABLED" or (not Achievements.IS_FOREVER and not rawget(_G, "AchievementMicroButton")) then
 		Achievements.ensureAchievementMicroButton();
 	end
 
@@ -604,18 +679,14 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4, arg5)
 		if Achievements.RecordWorldStateScan then
 			Achievements.RecordWorldStateScan();
 		end
-		if Achievements.RecordBattlegroundWin then
-			Achievements.RecordBattlegroundWin();
-		end
+		local recorded = RecordBattlegroundScore();
 		if Achievements.RequestBattlefieldObjectiveScore then
 			Achievements.RequestBattlefieldObjectiveScore();
 		end
 		if Achievements.RecordArenaParticipation then
 			Achievements.RecordArenaParticipation();
 		end
-		if Achievements.RecordArenaWin then
-			Achievements.RecordArenaWin();
-		end
-		Achievements.RefreshCriteriaAchievements(false);
+		recorded = Achievements.RecordArenaWin() or recorded;
+		Achievements.RefreshCriteriaAchievements(recorded == true);
 	end
 end);

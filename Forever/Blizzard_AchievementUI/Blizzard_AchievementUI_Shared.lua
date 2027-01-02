@@ -94,13 +94,13 @@ function AchievementsFrame_OnShow (self)
 		AchievementsFrame.wasShown = true;
 		AchievementsCategoryButton_OnClick(AchievementsFrameCategoriesContainerButton1);
 	end
-	UpdateMicroButtons();
+	AchievementsAddon.AchievementMicroButton_Update();
 	AchievementsFrame_LoadTextures();
 end
 
 function AchievementsFrame_OnHide (self)
 	PlaySoundFile(ACHIEVEMENT_MENU_CLOSE_SOUND_FILE, "SFX");
-	UpdateMicroButtons();
+	AchievementsAddon.AchievementMicroButton_Update();
 	AchievementsFrame_ClearTextures();
 end
 

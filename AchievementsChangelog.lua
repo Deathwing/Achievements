@@ -2,19 +2,19 @@ local Achievements = _G.Achievements;
 local Changelog = {};
 Achievements.Changelog = Changelog;
 
-local VERSION = "1.2.5";
+local VERSION = "1.2.6";
 local TITLES = {
 	deDE = "Neuerungen", esES = "Novedades", esMX = "Novedades", frFR = "Nouveautés",
 	itIT = "Novità", koKR = "새로운 소식", ptBR = "Novidades", ruRU = "Что нового",
 	zhCN = "更新内容", zhTW = "更新內容",
 };
 local NOTES = {
-	"Use /ach changelog for release notes and /ach versions to check which data is active.",
-	"Release notes and reminders appear one at a time while you rest out of combat.",
-	"Daily quest totals and streaks in The Burning Crusade now follow the server reset.",
-	"On WoW Forever, lost taps no longer count as kills. Looting a solo dungeon kill can confirm XP credit.",
-	"Dungeon deaths on WoW Forever still count if you release or reload right away.",
-	"Added support for WoW Forever 1.60.2.",
+	"WoW Forever now fills in missing exploration progress, including Zul'Gurub.",
+	"Bag and bank scans retry hidden counts. Fast disenchants count once. Winning rolls of 100 can now earn Needy or Greedy.",
+	"Rejoining a battleground can recover missed objectives without a second win. Arena streaks use your current rating in that bracket.",
+	"In Burning Crusade, daily quest totals and streaks survive reloads and missing quest counts.",
+	"Deaths after a quick resurrection count again. Heroic boss kills now grant credit in Burning Crusade.",
+	"On WoW Forever, repeat boss kills count after a dungeon reset, even if you skipped the first loot.",
 };
 local frame, waiting;
 
@@ -35,6 +35,11 @@ local function CreateWindow()
 		tile = true, tileSize = 32, edgeSize = 32,
 		insets = { left = 11, right = 12, top = 12, bottom = 11 },
 	});
+
+	local fill = window:CreateTexture(nil, "BACKGROUND", nil, -8);
+	fill:SetPoint("TOPLEFT", 11, -12);
+	fill:SetPoint("BOTTOMRIGHT", -12, 11);
+	fill:SetColorTexture(0, 0, 0, 1);
 
 	local close = CreateFrame("Button", nil, window, "UIPanelCloseButton");
 	close:SetPoint("TOPRIGHT", -4, -4);

@@ -450,11 +450,6 @@ function AchievementsFrameAchievements_OnEvent (self, event, ...)
 		
 		AchievementsFrame_UpdateTrackedAchievements(GetTrackedAchievements());
 	end
-	
-	
-	if ( not AchievementMicroButton:IsShown() ) then
-		AchievementMicroButton_Update();
-	end
 end
 
 function AchievementsFrameAchievementsBackdrop_OnLoad (self)

@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.2.6](https://github.com/Deathwing/Achievements/releases/tag/v1.2.6) (2027-01-02)
+
+- WoW Forever now fills in missing exploration progress, including Zul'Gurub.
+- Bag and bank scans retry hidden counts. Fast disenchants count once. Winning rolls of 100 can now earn Needy or Greedy.
+- Rejoining a battleground can recover missed objectives without a second win. Arena streaks use your current rating in that bracket.
+- In Burning Crusade, daily quest totals and streaks survive reloads and missing quest counts.
+- Deaths after a quick resurrection count again. Heroic boss kills now grant credit in Burning Crusade.
+- On WoW Forever, repeat boss kills count after a dungeon reset, even if you skipped the first loot.
+
 ## [v1.2.5](https://github.com/Deathwing/Achievements/releases/tag/v1.2.5) (2026-12-28)
 
 - Use /ach changelog for release notes and /ach versions to check which data is active.
